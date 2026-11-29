@@ -493,4 +493,139 @@ class StaffAndAdminTest extends TestCase
             Carbon::setTestNow();
         }
     }
+
+    public function test_admin_can_update_daily_stock_limit_and_reset_active_items(): void
+    {
+        // Admin updates daily_stock_limit independently from current_stock
+        $updateRes = $this->actingAs($this->adminUser)
+            ->postJson("/api/v1/admin/menu/{$this->menuItem->id}", [
+                'quantity' => 5,
+                'daily_stock_limit' => 40,
+            ]);
+
+        $updateRes->assertStatus(200)
+            ->assertJsonPath('data.current_stock', 5)
+            ->assertJsonPath('data.daily_stock_limit', 40);
+
+        // Mark item sold out during the day
+        $this->menuItem->update([
+            'current_stock' => 0,
+            'is_sold_out' => true,
+        ]);
+
+        // Create an inactive item that should not be reset
+        $inactiveItem = MenuItem::create([
+            'category_id' => $this->menuItem->category_id,
+            'name' => 'Inactive Special',
+            'price' => 95.00,
+            'daily_stock_limit' => 20,
+            'current_stock' => 0,
+            'is_sold_out' => true,
+            'is_active' => false,
+            'active_date' => null,
+        ]);
+
+        // Reset Today's Stock restores active items to daily_stock_limit
+        $resetRes = $this->actingAs($this->adminUser)
+            ->postJson('/api/v1/admin/menu/reset-daily-stock');
+
+        $resetRes->assertStatus(200)
+            ->assertJsonPath('data.updated_count', 1);
+
+        $this->assertEquals(40, $this->menuItem->fresh()->current_stock);
+        $this->assertFalse($this->menuItem->fresh()->is_sold_out);
+        $this->assertEquals(0, $inactiveItem->fresh()->current_stock);
+        $this->assertTrue($inactiveItem->fresh()->is_sold_out);
+    }
+
+    public function test_hybrid_expired_hold_grace_window_for_cash_vs_gcash_orders(): void
+    {
+        $startingStock = $this->menuItem->current_stock;
+
+        // 1. Cash order expired 2 min ago (within 5-min grace window) -> stays pending & flagged expired
+        $cashGraceOrder = Order::create([
+            'daily_queue_number' => 10,
+            'order_date' => now()->toDateString(),
+            'customer_name' => 'Grace Cash',
+            'status' => 'pending',
+            'subtotal' => 85.00,
+            'total_amount' => 85.00,
+        ]);
+        PaymentRecord::create([
+            'order_id' => $cashGraceOrder->id,
+            'method' => 'counter_cash',
+            'amount' => 85.00,
+            'status' => 'unverified',
+        ]);
+        StockHold::create([
+            'order_id' => $cashGraceOrder->id,
+            'menu_item_id' => $this->menuItem->id,
+            'quantity' => 2,
+            'status' => 'active',
+            'expires_at' => now()->subMinutes(2),
+        ]);
+
+        // 2. Cash order expired 8 min ago (past 5-min grace window) -> auto-cancelled & stock restored
+        $cashExpiredOrder = Order::create([
+            'daily_queue_number' => 11,
+            'order_date' => now()->toDateString(),
+            'customer_name' => 'Past Grace Cash',
+            'status' => 'pending',
+            'subtotal' => 85.00,
+            'total_amount' => 85.00,
+        ]);
+        PaymentRecord::create([
+            'order_id' => $cashExpiredOrder->id,
+            'method' => 'counter_cash',
+            'amount' => 85.00,
+            'status' => 'unverified',
+        ]);
+        StockHold::create([
+            'order_id' => $cashExpiredOrder->id,
+            'menu_item_id' => $this->menuItem->id,
+            'quantity' => 3,
+            'status' => 'active',
+            'expires_at' => now()->subMinutes(8),
+        ]);
+
+        // 3. GCash order expired 20 min ago -> NOT auto-cancelled, stays pending & flagged expired
+        $gcashExpiredOrder = Order::create([
+            'daily_queue_number' => 12,
+            'order_date' => now()->toDateString(),
+            'customer_name' => 'Late GCash',
+            'status' => 'pending',
+            'subtotal' => 85.00,
+            'total_amount' => 85.00,
+        ]);
+        PaymentRecord::create([
+            'order_id' => $gcashExpiredOrder->id,
+            'method' => 'gcash',
+            'amount' => 85.00,
+            'status' => 'unverified',
+            'reference_number' => '123456789012',
+        ]);
+        StockHold::create([
+            'order_id' => $gcashExpiredOrder->id,
+            'menu_item_id' => $this->menuItem->id,
+            'quantity' => 1,
+            'status' => 'active',
+            'expires_at' => now()->subMinutes(20),
+        ]);
+
+        $res = $this->actingAs($this->staffUser)->getJson('/api/v1/staff/orders');
+        $res->assertStatus(200);
+
+        $orders = collect($res->json('data.orders'));
+        $this->assertEquals('cancelled', $cashExpiredOrder->fresh()->status);
+        $this->assertEquals($startingStock + 3, $this->menuItem->fresh()->current_stock);
+
+        $graceEntry = $orders->firstWhere('order_uuid', $cashGraceOrder->uuid);
+        $this->assertEquals('pending', $graceEntry['status']);
+        $this->assertTrue($graceEntry['is_hold_expired']);
+        $this->assertSame(0, $graceEntry['hold_seconds_remaining']);
+
+        $gcashEntry = $orders->firstWhere('order_uuid', $gcashExpiredOrder->uuid);
+        $this->assertEquals('pending', $gcashEntry['status']);
+        $this->assertTrue($gcashEntry['is_hold_expired']);
+    }
 }

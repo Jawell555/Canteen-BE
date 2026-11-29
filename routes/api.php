@@ -64,6 +64,7 @@ Route::prefix('v1')->group(function () {
     Route::prefix('admin')->middleware(['auth:sanctum', 'role:admin'])->group(function () {
         Route::get('/menu', [AdminMenuController::class, 'index']);
         Route::post('/menu', [AdminMenuController::class, 'store']);
+        Route::post('/menu/reset-daily-stock', [AdminMenuController::class, 'resetDailyStock']);
         Route::post('/menu/{id}', [AdminMenuController::class, 'update']);
         Route::put('/menu/{id}', [AdminMenuController::class, 'update']);
         Route::patch('/menu/{id}', [AdminMenuController::class, 'update']);

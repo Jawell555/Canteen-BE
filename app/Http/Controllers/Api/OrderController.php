@@ -68,6 +68,8 @@ class OrderController extends Controller
 
             $authenticatedUser = $request->user('sanctum');
 
+            $this->stockHoldService->releaseExpiredCashHolds(5);
+
             $orderResult = DB::transaction(function () use ($validated, $refNumber, $proofImageUrl, $request, $authenticatedUser) {
                 $menuIds = collect($validated['items'])
                     ->map(fn ($i) => (int) ($i['menu_item_id'] ?? $i['id']))
@@ -120,7 +122,6 @@ class OrderController extends Controller
                     'total_amount' => $totalAmount,
                 ]);
 
-                $now = now();
                 $orderItemRows = [];
                 foreach ($normalizedItems as $item) {
                     $orderItemRows[] = [
@@ -131,8 +132,6 @@ class OrderController extends Controller
                         'unit_price' => $item['unit_price'],
                         'custom_notes' => $item['custom_notes'],
                         'subtotal' => $item['subtotal'],
-                        'created_at' => $now,
-                        'updated_at' => $now,
                     ];
                 }
                 OrderItem::insert($orderItemRows);
@@ -191,7 +190,7 @@ class OrderController extends Controller
         }
 
         $hold = $order->stockHolds->first();
-        $secondsRemaining = $hold ? max(0, now()->diffInSeconds($hold->expires_at, false)) : 0;
+        $secondsRemaining = $hold ? max(0, (int) floor(now()->diffInSeconds($hold->expires_at, false))) : 0;
 
         return ApiResponse::success([
             'order' => $order,
