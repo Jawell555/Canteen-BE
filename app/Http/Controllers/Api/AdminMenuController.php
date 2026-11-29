@@ -8,6 +8,7 @@ use App\Models\AuditLog;
 use App\Models\Category;
 use App\Models\MenuItem;
 use App\Models\OrderItem;
+use App\Services\CanteenCache;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -247,30 +248,31 @@ class AdminMenuController extends Controller
         $today = Carbon::today()->toDateString();
 
         $updatedCount = DB::transaction(function () use ($today, $request) {
-            $items = MenuItem::where('is_active', true)->get();
+            $firstActiveId = MenuItem::where('is_active', true)->orderBy('id')->value('id') ?? 0;
 
-            foreach ($items as $item) {
-                $limit = max(0, (int) $item->daily_stock_limit);
-                $item->current_stock = $limit;
-                $item->is_sold_out = $limit <= 0;
-                $item->active_date = $today;
-                $item->save();
-            }
+            $count = MenuItem::where('is_active', true)->update([
+                'current_stock' => DB::raw('CASE WHEN daily_stock_limit > 0 THEN daily_stock_limit ELSE 0 END'),
+                'is_sold_out' => DB::raw('CASE WHEN daily_stock_limit <= 0 THEN true ELSE false END'),
+                'active_date' => $today,
+                'updated_at' => now(),
+            ]);
 
             AuditLog::create([
                 'user_id' => $request->user()?->id,
                 'action' => 'reset_daily_stock',
                 'entity_type' => 'menu_items',
-                'entity_id' => $items->first()?->id ?? 0,
+                'entity_id' => $firstActiveId,
                 'details' => [
                     'scope' => 'bulk_active_items',
-                    'updated_count' => $items->count(),
+                    'updated_count' => $count,
                     'active_date' => $today,
                 ],
                 'ip_address' => $request->ip(),
             ]);
 
-            return $items->count();
+            DB::afterCommit(fn () => CanteenCache::forgetMenu());
+
+            return $count;
         });
 
         return ApiResponse::success([

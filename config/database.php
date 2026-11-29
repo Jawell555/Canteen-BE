@@ -97,6 +97,12 @@ return [
             'prefix_indexes' => true,
             'search_path' => 'public',
             'sslmode' => env('DB_SSLMODE', 'prefer'),
+            // PgBouncer / Neon transaction pooling rewrites named prepared statements at the protocol
+            // level, causing pdo_pgsql's implicit `DEALLOCATE` in statement destructors to fail and
+            // abort active PostgreSQL transactions (SQLSTATE[25P02]). Use PQexecParams instead.
+            'options' => extension_loaded('pdo_pgsql') && defined('PDO::PGSQL_ATTR_DISABLE_PREPARES') ? [
+                PDO::PGSQL_ATTR_DISABLE_PREPARES => true,
+            ] : [],
         ],
 
         'sqlsrv' => [
