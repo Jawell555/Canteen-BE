@@ -32,7 +32,7 @@ class StockHoldService
         }
         ksort($qtyByMenuId);
 
-        DB::transaction(function () use ($order, $items, $qtyByMenuId, $expiresAt, $now) {
+        $work = function () use ($order, $items, $qtyByMenuId, $expiresAt, $now) {
             $menuItems = MenuItem::whereIn('id', array_keys($qtyByMenuId))
                 ->orderBy('id')
                 ->lockForUpdate()
@@ -74,7 +74,13 @@ class StockHoldService
             }
 
             DB::afterCommit(fn () => CanteenCache::forgetMenu());
-        });
+        };
+
+        if (DB::transactionLevel() > 0) {
+            $work();
+        } else {
+            DB::transaction($work);
+        }
 
         return $expiresAt;
     }
@@ -117,28 +123,38 @@ class StockHoldService
     {
         $cutoff = now()->subMinutes(max(0, $graceMinutes));
 
-        if (! StockHold::where('status', 'active')->where('expires_at', '<=', $cutoff)->exists()) {
+        $eligibleHoldIdsQuery = fn () => StockHold::query()
+            ->join('orders', 'orders.id', '=', 'stock_holds.order_id')
+            ->leftJoin('payment_records', 'payment_records.order_id', '=', 'orders.id')
+            ->where('stock_holds.status', 'active')
+            ->where('stock_holds.expires_at', '<=', $cutoff)
+            ->where('orders.status', 'pending')
+            ->where(function ($query) {
+                $query->whereNull('payment_records.method')
+                    ->orWhere('payment_records.method', 'counter_cash');
+            });
+
+        // Fast SQL-only pre-check skips GCash holds so staff polling doesn't open wasted transactions.
+        if (! $eligibleHoldIdsQuery()->exists()) {
             return 0;
         }
 
         $releasedCount = 0;
 
-        DB::transaction(function () use ($cutoff, $graceMinutes, &$releasedCount) {
-            $expiredCashHolds = StockHold::with(['order:id,status', 'order.paymentRecord:id,order_id,method'])
+        DB::transaction(function () use ($eligibleHoldIdsQuery, $graceMinutes, &$releasedCount) {
+            $eligibleIds = $eligibleHoldIdsQuery()
+                ->orderBy('stock_holds.id')
+                ->pluck('stock_holds.id');
+
+            if ($eligibleIds->isEmpty()) {
+                return;
+            }
+
+            $expiredCashHolds = StockHold::with('order:id,status')
+                ->whereIn('id', $eligibleIds)
                 ->where('status', 'active')
-                ->where('expires_at', '<=', $cutoff)
                 ->lockForUpdate()
-                ->get()
-                ->filter(function (StockHold $hold) {
-                    if ($hold->order?->status !== 'pending') {
-                        return false;
-                    }
-
-                    $method = $hold->order->paymentRecord?->method ?? 'counter_cash';
-
-                    return $method === 'counter_cash';
-                })
-                ->values();
+                ->get();
 
             if ($expiredCashHolds->isEmpty()) {
                 return;

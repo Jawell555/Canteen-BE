@@ -27,6 +27,15 @@ RUN mkdir -p storage/framework/cache storage/framework/sessions storage/framewor
     && apk add --no-cache libcap \
     && setcap -r /usr/local/bin/frankenphp
 
+# Production OPcache tuning to avoid per-request stat syscalls
+RUN { \
+        echo "opcache.enable=1"; \
+        echo "opcache.validate_timestamps=0"; \
+        echo "opcache.memory_consumption=128"; \
+        echo "opcache.interned_strings_buffer=16"; \
+        echo "opcache.max_accelerated_files=10000"; \
+    } > /usr/local/etc/php/conf.d/opcache-prod.ini
+
 # Default environment settings
 ENV APP_ENV=production
 ENV APP_DEBUG=false

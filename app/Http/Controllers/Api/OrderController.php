@@ -12,6 +12,7 @@ use App\Models\PaymentRecord;
 use App\Services\QueueNumberService;
 use App\Services\StockHoldService;
 use Exception;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -165,6 +166,10 @@ class OrderController extends Controller
                 'hold_expires_at' => $expiresAt->toIso8601ZuluString(),
                 'hold_seconds_remaining' => 600,
             ], 'Order placed successfully. Stock reserved for 10 minutes.', 201);
+        } catch (QueryException $e) {
+            report($e);
+
+            return ApiResponse::error('Unable to complete checkout right now. Please try again.', 500);
         } catch (Exception $e) {
             return ApiResponse::error($e->getMessage() ?: 'Checkout failed', 400);
         }

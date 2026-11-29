@@ -17,15 +17,14 @@ class QueueNumberService
     {
         $date = $orderDate ?: Carbon::today()->toDateString();
 
-        return DB::transaction(function () use ($date) {
+        $work = function () use ($date) {
             // Using whereDate ensures compatibility across PostgreSQL and SQLite
             // when timestamps or date strings are formatted differently.
-            $highestOrder = Order::whereDate('order_date', $date)
+            $maxNumber = (int) (Order::whereDate('order_date', $date)
                 ->orderByDesc('daily_queue_number')
                 ->lockForUpdate()
-                ->first();
+                ->value('daily_queue_number') ?? 0);
 
-            $maxNumber = $highestOrder ? (int) $highestOrder->daily_queue_number : 0;
             $nextNumber = ($maxNumber >= 999) ? 1 : $maxNumber + 1;
             $formatted = '#'.str_pad((string) $nextNumber, 3, '0', STR_PAD_LEFT);
 
@@ -33,6 +32,12 @@ class QueueNumberService
                 'number' => $nextNumber,
                 'formatted' => $formatted,
             ];
-        });
+        };
+
+        if (DB::transactionLevel() > 0) {
+            return $work();
+        }
+
+        return DB::transaction($work);
     }
 }
