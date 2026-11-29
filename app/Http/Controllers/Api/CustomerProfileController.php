@@ -18,9 +18,13 @@ class CustomerProfileController extends Controller
     public function orders(Request $request): JsonResponse
     {
         $user = $request->user();
-        $perPage = $request->integer('per_page', 10);
+        $perPage = min(50, max(1, $request->integer('per_page', 10)));
 
-        $paginator = Order::with(['orderItems.menuItem', 'paymentRecord', 'feedback'])
+        $paginator = Order::with([
+            'orderItems.menuItem:id,name,image_url,current_stock,is_sold_out',
+            'paymentRecord:id,order_id,method,status,amount,reference_number',
+            'feedback:id,order_id',
+        ])
             ->where('user_id', $user->id)
             ->latest()
             ->paginate($perPage);
@@ -47,18 +51,25 @@ class CustomerProfileController extends Controller
                 'payment' => $order->paymentRecord,
                 'has_feedback' => $order->feedback !== null,
                 'items' => $order->orderItems->map(function ($oi) {
+                    $menuItem = $oi->menuItem;
+                    $currentStock = $menuItem ? (int) $menuItem->current_stock : 0;
+                    $isSoldOut = $menuItem ? (bool) $menuItem->is_sold_out : true;
+
                     return [
                         'id' => $oi->menu_item_id,
-                        'name' => $oi->item_name ?: $oi->menuItem?->name ?: 'Item',
+                        'menu_item_id' => $oi->menu_item_id,
+                        'name' => $oi->item_name ?: $menuItem?->name ?: 'Item',
                         'price' => (float) $oi->unit_price,
                         'unit_price' => (float) $oi->unit_price,
                         'quantity' => (int) $oi->quantity,
                         'subtotal' => (float) $oi->subtotal,
                         'custom_notes' => $oi->custom_notes ?: '',
-                        'image_url' => $oi->menuItem?->image_url,
+                        'image_url' => $menuItem?->image_url,
+                        'current_stock' => $currentStock,
+                        'is_sold_out' => $isSoldOut,
+                        'is_available' => $menuItem !== null && ! $isSoldOut && $currentStock > 0,
                     ];
                 })->values(),
-                'order_items' => $order->orderItems,
             ];
         });
 
@@ -80,7 +91,10 @@ class CustomerProfileController extends Controller
     {
         $user = $request->user();
 
-        $favorites = Favorite::with('menuItem.category')
+        $favorites = Favorite::with([
+            'menuItem:id,category_id,name,description,price,image_url,current_stock,is_sold_out',
+            'menuItem.category:id,name,slug',
+        ])
             ->where('user_id', $user->id)
             ->latest('id')
             ->get()
@@ -90,31 +104,7 @@ class CustomerProfileController extends Controller
                     return null;
                 }
 
-                $emoji = $item->image_url;
-                if (! $emoji || $emoji === '🍽️') {
-                    $name = strtolower($item->name);
-                    if (str_contains($name, 'adobo')) {
-                        $emoji = '🍛';
-                    } elseif (str_contains($name, 'sinigang')) {
-                        $emoji = '🍲';
-                    } elseif (str_contains($name, 'inasal')) {
-                        $emoji = '🍗';
-                    } elseif (str_contains($name, 'tapsilog')) {
-                        $emoji = '🍳';
-                    } elseif (str_contains($name, 'shanghai') || str_contains($name, 'lumpia')) {
-                        $emoji = '🥢';
-                    } elseif (str_contains($name, 'turon')) {
-                        $emoji = '🍌';
-                    } elseif (str_contains($name, 'ham') || str_contains($name, 'cheese')) {
-                        $emoji = '🥪';
-                    } elseif (str_contains($name, 'calamansi') || str_contains($name, 'juice')) {
-                        $emoji = '🧃';
-                    } elseif (str_contains($name, 'gulaman') || str_contains($name, 'sago')) {
-                        $emoji = '🥤';
-                    } else {
-                        $emoji = '🍽️';
-                    }
-                }
+                $emoji = MenuItem::resolveEmoji($item->name, $item->image_url);
 
                 return [
                     'id' => $item->id,
