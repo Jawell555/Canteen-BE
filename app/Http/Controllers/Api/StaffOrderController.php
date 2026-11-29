@@ -21,6 +21,8 @@ class StaffOrderController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
+        $this->stockHoldService->releaseExpiredCashHolds(5);
+
         $query = Order::with([
             'orderItems.menuItem:id,name',
             'paymentRecord:id,order_id,method,status,amount,reference_number,proof_image_url',
@@ -40,7 +42,11 @@ class StaffOrderController extends Controller
 
         $orders = $query->get()->map(function ($order) {
             $activeHold = $order->stockHolds->first();
-            $holdSeconds = $activeHold ? max(0, now()->diffInSeconds($activeHold->expires_at, false)) : 0;
+            $holdSeconds = $activeHold ? max(0, (int) floor(now()->diffInSeconds($activeHold->expires_at, false))) : 0;
+            $isHoldExpired = $order->status === 'pending' && (
+                ($activeHold !== null && $holdSeconds <= 0)
+                || ($activeHold === null && $order->created_at && $order->created_at->lte(now()->subMinutes(10)))
+            );
 
             $items = $order->orderItems->map(function ($oi) {
                 return [
@@ -76,7 +82,9 @@ class StaffOrderController extends Controller
                 'customer_phone' => $order->customer_phone,
                 'status' => $order->status,
                 'created_at' => $order->created_at ? $order->created_at->format('h:i A') : '',
+                'created_at_iso' => $order->created_at?->toIso8601ZuluString(),
                 'hold_seconds_remaining' => $holdSeconds,
+                'is_hold_expired' => $isHoldExpired,
                 'total_amount' => (float) $order->total_amount,
                 'payment' => $payment,
                 'items' => $items,

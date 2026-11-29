@@ -66,7 +66,6 @@ class StockHoldService
                     'expires_at' => $expiresAt,
                     'status' => 'active',
                     'created_at' => $now,
-                    'updated_at' => $now,
                 ];
             }
 
@@ -87,7 +86,7 @@ class StockHoldService
     {
         StockHold::where('order_id', $order->id)
             ->where('status', 'active')
-            ->update(['status' => 'committed', 'updated_at' => now()]);
+            ->update(['status' => 'committed']);
     }
 
     /**
@@ -108,6 +107,68 @@ class StockHoldService
             $this->restoreInventoryAndReleaseHolds($holds);
             DB::afterCommit(fn () => CanteenCache::forgetMenu());
         });
+    }
+
+    /**
+     * Release expired active holds for unpaid cash orders past the grace window
+     * and restore their reserved stock atomically. GCash orders stay flagged for staff review.
+     */
+    public function releaseExpiredCashHolds(int $graceMinutes = 5): int
+    {
+        $cutoff = now()->subMinutes(max(0, $graceMinutes));
+
+        if (! StockHold::where('status', 'active')->where('expires_at', '<=', $cutoff)->exists()) {
+            return 0;
+        }
+
+        $releasedCount = 0;
+
+        DB::transaction(function () use ($cutoff, $graceMinutes, &$releasedCount) {
+            $expiredCashHolds = StockHold::with(['order:id,status', 'order.paymentRecord:id,order_id,method'])
+                ->where('status', 'active')
+                ->where('expires_at', '<=', $cutoff)
+                ->lockForUpdate()
+                ->get()
+                ->filter(function (StockHold $hold) {
+                    if ($hold->order?->status !== 'pending') {
+                        return false;
+                    }
+
+                    $method = $hold->order->paymentRecord?->method ?? 'counter_cash';
+
+                    return $method === 'counter_cash';
+                })
+                ->values();
+
+            if ($expiredCashHolds->isEmpty()) {
+                return;
+            }
+
+            $releasedCount = $expiredCashHolds->count();
+            $this->restoreInventoryAndReleaseHolds($expiredCashHolds);
+
+            $pendingOrderIds = $expiredCashHolds
+                ->pluck('order')
+                ->filter(fn ($order) => $order !== null && $order->status === 'pending')
+                ->pluck('id')
+                ->unique()
+                ->values()
+                ->all();
+
+            if ($pendingOrderIds !== []) {
+                Order::whereIn('id', $pendingOrderIds)
+                    ->where('status', 'pending')
+                    ->update([
+                        'status' => 'cancelled',
+                        'cancellation_reason' => "Auto-cancelled: Cash payment hold and {$graceMinutes}-minute grace window expired",
+                        'updated_at' => now(),
+                    ]);
+            }
+
+            DB::afterCommit(fn () => CanteenCache::forgetMenu());
+        });
+
+        return $releasedCount;
     }
 
     /**
@@ -189,7 +250,6 @@ class StockHoldService
 
         StockHold::whereIn('id', $holdIds)->update([
             'status' => 'released',
-            'updated_at' => now(),
         ]);
     }
 }

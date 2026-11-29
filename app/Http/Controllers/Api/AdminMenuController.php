@@ -11,6 +11,7 @@ use App\Models\OrderItem;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 
 class AdminMenuController extends Controller
 {
@@ -148,20 +149,22 @@ class AdminMenuController extends Controller
             $menuItem->price = $validated['price'];
         }
 
+        $hasExplicitDailyLimit = array_key_exists('daily_stock_limit', $validated) && $validated['daily_stock_limit'] !== null;
+        if ($hasExplicitDailyLimit) {
+            $menuItem->daily_stock_limit = (int) $validated['daily_stock_limit'];
+        }
+
         if (array_key_exists('quantity', $validated) && $validated['quantity'] !== null) {
             $newQty = (int) $validated['quantity'];
             $menuItem->current_stock = $newQty;
-            $menuItem->daily_stock_limit = max($newQty, (int) $menuItem->daily_stock_limit);
+            if (! $hasExplicitDailyLimit) {
+                $menuItem->daily_stock_limit = max($newQty, (int) $menuItem->daily_stock_limit);
+            }
             if (! array_key_exists('is_sold_out', $validated)) {
                 $menuItem->is_sold_out = $newQty <= 0;
             }
-        } else {
-            if (array_key_exists('daily_stock_limit', $validated) && $validated['daily_stock_limit'] !== null) {
-                $menuItem->daily_stock_limit = (int) $validated['daily_stock_limit'];
-            }
-            if (array_key_exists('current_stock', $validated) && $validated['current_stock'] !== null) {
-                $menuItem->current_stock = (int) $validated['current_stock'];
-            }
+        } elseif (array_key_exists('current_stock', $validated) && $validated['current_stock'] !== null) {
+            $menuItem->current_stock = (int) $validated['current_stock'];
         }
 
         if (array_key_exists('is_sold_out', $validated) && $validated['is_sold_out'] !== null) {
@@ -234,6 +237,46 @@ class AdminMenuController extends Controller
             'is_active' => (bool) $menuItem->is_active,
             'active_date' => $menuItem->active_date?->toDateString(),
         ], $menuItem->is_active ? 'Meal activated for today\'s menu' : 'Meal deactivated from today\'s menu');
+    }
+
+    /**
+     * Reset current_stock to daily_stock_limit for all active menu items.
+     */
+    public function resetDailyStock(Request $request): JsonResponse
+    {
+        $today = Carbon::today()->toDateString();
+
+        $updatedCount = DB::transaction(function () use ($today, $request) {
+            $items = MenuItem::where('is_active', true)->get();
+
+            foreach ($items as $item) {
+                $limit = max(0, (int) $item->daily_stock_limit);
+                $item->current_stock = $limit;
+                $item->is_sold_out = $limit <= 0;
+                $item->active_date = $today;
+                $item->save();
+            }
+
+            AuditLog::create([
+                'user_id' => $request->user()?->id,
+                'action' => 'reset_daily_stock',
+                'entity_type' => 'menu_items',
+                'entity_id' => $items->first()?->id ?? 0,
+                'details' => [
+                    'scope' => 'bulk_active_items',
+                    'updated_count' => $items->count(),
+                    'active_date' => $today,
+                ],
+                'ip_address' => $request->ip(),
+            ]);
+
+            return $items->count();
+        });
+
+        return ApiResponse::success([
+            'updated_count' => $updatedCount,
+            'today_date' => $today,
+        ], "Reset daily stock for {$updatedCount} active menu items");
     }
 
     /**
