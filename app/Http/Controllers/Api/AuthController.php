@@ -39,7 +39,7 @@ class AuthController extends Controller
         $token = $user->createToken('auth_token')->plainTextToken;
 
         return ApiResponse::success([
-            'user' => $user,
+            'user' => $user->fresh(),
             'token' => $token,
         ], 'Registration successful', 201);
     }

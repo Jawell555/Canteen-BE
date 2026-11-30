@@ -9,6 +9,7 @@ use App\Http\Controllers\Api\CustomerProfileController;
 use App\Http\Controllers\Api\FeedbackController;
 use App\Http\Controllers\Api\MenuController;
 use App\Http\Controllers\Api\OrderController;
+use App\Http\Controllers\Api\ProfileController;
 use App\Http\Controllers\Api\StaffMenuController;
 use App\Http\Controllers\Api\StaffOrderController;
 use Illuminate\Support\Facades\Route;
@@ -37,6 +38,15 @@ Route::prefix('v1')->group(function () {
             Route::get('/me', [AuthController::class, 'me']);
             Route::post('/logout', [AuthController::class, 'logout']);
         });
+    });
+
+    // Authenticated User Profile & Photo Storage (Customer, Staff, Admin)
+    Route::prefix('profile')->middleware('auth:sanctum')->group(function () {
+        Route::get('/', [ProfileController::class, 'show']);
+        Route::patch('/', [ProfileController::class, 'update']);
+        Route::put('/', [ProfileController::class, 'update']);
+        Route::post('/photo', [ProfileController::class, 'uploadPhoto']);
+        Route::delete('/photo', [ProfileController::class, 'deletePhoto']);
     });
 
     // Menu Catalog Routes

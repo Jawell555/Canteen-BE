@@ -9,10 +9,11 @@ use App\Models\OrderItem;
 use App\Models\PaymentRecord;
 use App\Models\StockHold;
 use App\Models\User;
+use App\Services\CloudinaryService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\Storage;
+use Mockery;
 use Tests\TestCase;
 
 class StaffAndAdminTest extends TestCase
@@ -397,8 +398,6 @@ class StaffAndAdminTest extends TestCase
 
     public function test_admin_can_toggle_menu_active_upload_photo_and_track_ordered_count(): void
     {
-        Storage::fake('public');
-
         $order = Order::create([
             'daily_queue_number' => 9,
             'order_date' => now()->toDateString(),
@@ -466,8 +465,23 @@ class StaffAndAdminTest extends TestCase
             ->assertStatus(200)
             ->assertJsonCount(1, 'data.items');
 
-        // Admin creates item with photo upload and quantity field
-        $file = UploadedFile::fake()->create('caldereta.jpg', 120, 'image/jpeg');
+        // Admin creates item with Cloudinary photo upload and quantity field
+        $pngBinary = base64_decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
+        );
+        $file = UploadedFile::fake()->createWithContent('caldereta.png', $pngBinary);
+        $expectedCloudUrl = 'https://res.cloudinary.com/demo/image/upload/v1/canteena/menu-items/caldereta.png';
+
+        $cloudinaryMock = Mockery::mock(CloudinaryService::class);
+        $cloudinaryMock->shouldReceive('uploadMenuImage')
+            ->once()
+            ->with(Mockery::type(UploadedFile::class))
+            ->andReturn([
+                'url' => $expectedCloudUrl,
+                'public_id' => 'canteena/menu-items/caldereta',
+            ]);
+        $this->app->instance(CloudinaryService::class, $cloudinaryMock);
+
         $uploadRes = $this->actingAs($this->adminUser)
             ->post('/api/v1/admin/menu', [
                 'name' => 'Beef Caldereta',
@@ -479,11 +493,14 @@ class StaffAndAdminTest extends TestCase
 
         $uploadRes->assertStatus(201)
             ->assertJsonPath('data.current_stock', 25)
-            ->assertJsonPath('data.quantity', 25);
+            ->assertJsonPath('data.quantity', 25)
+            ->assertJsonPath('data.image_url', $expectedCloudUrl);
 
-        $imageUrl = $uploadRes->json('data.image_url');
-        $this->assertStringContainsString('/api/v1/media/menu/', $imageUrl);
-        Storage::disk('public')->assertExists('menu/'.basename($imageUrl));
+        $this->assertDatabaseHas('menu_items', [
+            'name' => 'Beef Caldereta',
+            'image_url' => $expectedCloudUrl,
+            'image_public_id' => 'canteena/menu-items/caldereta',
+        ]);
 
         // Active items persist across calendar days unless manually deactivated by admin
         Carbon::setTestNow(now()->addDay());
