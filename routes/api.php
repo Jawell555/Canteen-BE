@@ -30,6 +30,8 @@ Route::prefix('v1')->group(function () {
 
     // Authentication Routes
     Route::prefix('auth')->group(function () {
+        Route::post('/register/send-otp', [AuthController::class, 'sendRegistrationOtp'])
+            ->middleware('throttle:10,1');
         Route::post('/register', [AuthController::class, 'register']);
         Route::post('/login', [AuthController::class, 'login']);
 
