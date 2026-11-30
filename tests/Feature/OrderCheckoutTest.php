@@ -221,6 +221,7 @@ class OrderCheckoutTest extends TestCase
         $customerAUuid = $customerAOrderRes->json('data.order_uuid');
 
         // Queue #003: Logged-in Customer C
+        $this->app['auth']->forgetGuards();
         $customerCOrderRes = $this->withHeader('Authorization', "Bearer {$tokenC}")
             ->postJson('/api/v1/orders/checkout', [
                 'customer_name' => 'Customer C',
@@ -231,6 +232,7 @@ class OrderCheckoutTest extends TestCase
         $customerCUuid = $customerCOrderRes->json('data.order_uuid');
 
         // 1. Logged-in Customer A can track their own Queue #002 & UUID
+        $this->app['auth']->forgetGuards();
         $this->withHeader('Authorization', "Bearer {$tokenA}")
             ->getJson('/api/v1/orders/lookup?queue_number=002')
             ->assertStatus(200)
@@ -256,7 +258,9 @@ class OrderCheckoutTest extends TestCase
             ->assertStatus(404);
 
         // 4. Guest CAN track guest Queue #001 & UUID, CANNOT track customer orders
-        $this->getJson('/api/v1/orders/lookup?queue_number=001')
+        $this->app['auth']->forgetGuards();
+        $this->withHeaders(['Authorization' => ''])
+            ->getJson('/api/v1/orders/lookup?queue_number=001')
             ->assertStatus(200)
             ->assertJsonPath('data.queue_number', '#001');
         $this->getJson("/api/v1/orders/{$guestUuid}")

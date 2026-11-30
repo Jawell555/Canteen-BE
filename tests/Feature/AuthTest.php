@@ -126,11 +126,28 @@ class AuthTest extends TestCase
 
     public function test_customer_registration_requires_unique_valid_email(): void
     {
+        Mail::fake();
+
+        $this->postJson('/api/v1/auth/register/send-otp', [
+            'name' => 'Maria Santos',
+            'email' => 'maria@example.com',
+            'password' => 'secret123',
+            'password_confirmation' => 'secret123',
+        ])->assertStatus(200);
+
+        $sentOtp = null;
+        Mail::assertSent(RegistrationOtpMail::class, function (RegistrationOtpMail $mail) use (&$sentOtp) {
+            $sentOtp = $mail->otp;
+
+            return $mail->hasTo('maria@example.com');
+        });
+
         $this->postJson('/api/v1/auth/register', [
             'name' => 'Maria Santos',
             'email' => 'maria@example.com',
             'password' => 'secret123',
             'password_confirmation' => 'secret123',
+            'otp' => $sentOtp,
         ])->assertStatus(201);
 
         $this->postJson('/api/v1/auth/register', [
@@ -138,6 +155,7 @@ class AuthTest extends TestCase
             'email' => 'MARIA@example.com',
             'password' => 'secret123',
             'password_confirmation' => 'secret123',
+            'otp' => '123456',
         ])->assertStatus(422)
             ->assertJsonValidationErrors(['email']);
 
@@ -146,6 +164,7 @@ class AuthTest extends TestCase
             'email' => 'not-an-email',
             'password' => 'secret123',
             'password_confirmation' => 'secret123',
+            'otp' => '123456',
         ])->assertStatus(422)
             ->assertJsonValidationErrors(['email']);
     }
