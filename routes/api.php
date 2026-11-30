@@ -9,6 +9,7 @@ use App\Http\Controllers\Api\CustomerProfileController;
 use App\Http\Controllers\Api\FeedbackController;
 use App\Http\Controllers\Api\MenuController;
 use App\Http\Controllers\Api\OrderController;
+use App\Http\Controllers\Api\PaymentSettingController;
 use App\Http\Controllers\Api\ProfileController;
 use App\Http\Controllers\Api\StaffMenuController;
 use App\Http\Controllers\Api\StaffOrderController;
@@ -16,10 +17,10 @@ use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Storage;
 
 Route::prefix('v1')->group(function () {
-    // Public media serving for uploaded menu photos
-    Route::get('/media/menu/{filename}', function (string $filename) {
+    // Public media serving for uploaded menu, payment QR, and payment proof photos
+    Route::get('/media/{folder}/{filename}', function (string $folder, string $filename) {
         $safeName = basename($filename);
-        $path = Storage::disk('public')->path('menu/'.$safeName);
+        $path = Storage::disk('public')->path($folder.'/'.$safeName);
         if (! is_file($path)) {
             abort(404);
         }
@@ -27,7 +28,9 @@ Route::prefix('v1')->group(function () {
         return response()->file($path, [
             'Cache-Control' => 'public, max-age=31536000',
         ]);
-    })->where('filename', '[A-Za-z0-9._-]+');
+    })->where('folder', 'menu|payment|proofs')->where('filename', '[A-Za-z0-9._-]+');
+
+    Route::get('/payment/gcash-qr', [PaymentSettingController::class, 'showGcashQr']);
 
     // Authentication Routes
     Route::prefix('auth')->group(function () {
@@ -94,6 +97,7 @@ Route::prefix('v1')->group(function () {
 
         Route::get('/reports/sales', [AdminReportController::class, 'sales']);
         Route::get('/audit-logs', [AdminReportController::class, 'auditLogs']);
+        Route::post('/payment/gcash-qr', [PaymentSettingController::class, 'updateGcashQr']);
     });
 
     // Feedback & Reviews (Phase 6 - T035)

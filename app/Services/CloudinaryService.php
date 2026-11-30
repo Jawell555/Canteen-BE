@@ -15,7 +15,8 @@ class CloudinaryService
      */
     public function isConfigured(): bool
     {
-        return $this->cloudName() !== ''
+        return class_exists(Cloudinary::class)
+            && $this->cloudName() !== ''
             && $this->apiKey() !== ''
             && $this->apiSecret() !== '';
     }
@@ -122,6 +123,44 @@ class CloudinaryService
         }
 
         return $this->deleteManagedAsset($publicId, 'menu image', ['menu_item_id' => $menuItemId]);
+    }
+
+    /**
+     * Upload a payment-related image (GCash QR or payment proof) to Cloudinary.
+     *
+     * @return array{url: string, public_id: string}
+     */
+    public function uploadPaymentImage(UploadedFile $file, string $subFolder, string $assetLabel): array
+    {
+        $folder = 'canteena/'.trim($subFolder, '/');
+
+        return $this->uploadImageToFolder(
+            $file,
+            $folder,
+            [
+                [
+                    'width' => 1400,
+                    'height' => 1400,
+                    'crop' => 'limit',
+                    'quality' => 'auto',
+                    'fetch_format' => 'auto',
+                ],
+            ],
+            $assetLabel
+        );
+    }
+
+    /**
+     * Delete a payment-related image from Cloudinary.
+     */
+    public function deletePaymentImage(string $publicId, string $subFolder, string $assetLabel): bool
+    {
+        $prefix = 'canteena/'.trim($subFolder, '/').'/';
+        if ($publicId === '' || ! str_starts_with($publicId, $prefix)) {
+            return false;
+        }
+
+        return $this->deleteManagedAsset($publicId, $assetLabel);
     }
 
     /**

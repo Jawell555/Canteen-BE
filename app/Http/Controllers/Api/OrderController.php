@@ -10,6 +10,7 @@ use App\Models\Order;
 use App\Models\OrderItem;
 use App\Models\PaymentRecord;
 use App\Models\User;
+use App\Services\CloudinaryService;
 use App\Services\QueueNumberService;
 use App\Services\StockHoldService;
 use Exception;
@@ -24,7 +25,8 @@ class OrderController extends Controller
 {
     public function __construct(
         protected StockHoldService $stockHoldService,
-        protected QueueNumberService $queueNumberService
+        protected QueueNumberService $queueNumberService,
+        protected CloudinaryService $cloudinaryService
     ) {}
 
     /**
@@ -47,7 +49,7 @@ class OrderController extends Controller
             'payment_method' => 'required|string|in:gcash,counter_cash',
             'reference_number' => 'nullable|string|max:100',
             'ref_no' => 'nullable|string|max:100',
-            'proof_image' => 'nullable|image|max:10240', // Max 10MB
+            'proof_image' => 'nullable|image|mimes:jpeg,png,jpg,webp,jfif|max:10240', // Max 10MB
             'items' => 'required|array|min:1',
             'items.*.menu_item_id' => 'required_without:items.*.id|integer|exists:menu_items,id',
             'items.*.id' => 'sometimes|integer|exists:menu_items,id',
@@ -56,17 +58,23 @@ class OrderController extends Controller
         ]);
 
         $refNumber = $validated['reference_number'] ?? $validated['ref_no'] ?? null;
-        if ($validated['payment_method'] === 'gcash' && empty($refNumber) && ! $request->hasFile('proof_image')) {
-            return ApiResponse::error('GCash reference number or proof image is required.', 422, [
-                'reference_number' => ['Please provide a GCash reference number or proof screenshot.'],
+        if ($validated['payment_method'] === 'gcash' && ! $request->hasFile('proof_image')) {
+            return ApiResponse::error('GCash payment proof screenshot is required.', 422, [
+                'proof_image' => ['Please upload your GCash payment proof screenshot.'],
             ]);
         }
 
         try {
             $proofImageUrl = null;
             if ($request->hasFile('proof_image')) {
-                $path = $request->file('proof_image')->store('proofs', 'public');
-                $proofImageUrl = Storage::url($path);
+                $file = $request->file('proof_image');
+                if ($this->cloudinaryService->isConfigured()) {
+                    $uploaded = $this->cloudinaryService->uploadPaymentImage($file, 'payment-proofs', 'GCash payment proof');
+                    $proofImageUrl = $uploaded['url'];
+                } else {
+                    $path = $file->store('proofs', 'public');
+                    $proofImageUrl = $request->getSchemeAndHttpHost().'/api/v1/media/proofs/'.basename($path);
+                }
             }
 
             $authenticatedUser = $request->user('sanctum');
