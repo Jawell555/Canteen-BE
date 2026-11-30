@@ -36,11 +36,15 @@ class MenuItem extends Model
     }
 
     /**
-     * Resolve display emoji cleanly when image_url is absent or generic.
+     * Resolve display emoji cleanly when image_url is absent or contains an image URL.
      */
     public static function resolveEmoji(?string $name, ?string $imageUrl = null): string
     {
-        if ($imageUrl && $imageUrl !== '🍽️') {
+        if (
+            $imageUrl
+            && $imageUrl !== '🍽️'
+            && ! preg_match('#^(https?://|/|data:image/|blob:)#i', $imageUrl)
+        ) {
             return $imageUrl;
         }
 
@@ -87,6 +91,10 @@ class MenuItem extends Model
         'is_sold_out',
         'is_active',
         'active_date',
+    ];
+
+    protected $hidden = [
+        'image_public_id',
     ];
 
     protected function casts(): array

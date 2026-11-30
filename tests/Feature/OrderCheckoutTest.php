@@ -7,7 +7,9 @@ use App\Models\MenuItem;
 use App\Models\User;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Tests\TestCase;
 
 class OrderCheckoutTest extends TestCase
@@ -54,13 +56,22 @@ class OrderCheckoutTest extends TestCase
 
     public function test_guest_can_checkout_with_gcash_and_reserve_stock(): void
     {
+        Storage::fake('public');
         $menuItem = MenuItem::first();
 
-        $response = $this->postJson('/api/v1/orders/checkout', [
+        $this->postJson('/api/v1/orders/checkout', [
+            'customer_name' => 'Pedro Penduko',
+            'payment_method' => 'gcash',
+            'items' => [['menu_item_id' => $menuItem->id, 'quantity' => 1]],
+        ])->assertStatus(422)->assertJsonValidationErrors(['proof_image']);
+
+        $tinyPng = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==');
+
+        $response = $this->post('/api/v1/orders/checkout', [
             'customer_name' => 'Pedro Penduko',
             'customer_phone' => '09191234567',
             'payment_method' => 'gcash',
-            'reference_number' => '9988776655443',
+            'proof_image' => UploadedFile::fake()->createWithContent('gcash-proof.png', $tinyPng),
             'items' => [
                 [
                     'menu_item_id' => $menuItem->id,
@@ -178,5 +189,144 @@ class OrderCheckoutTest extends TestCase
             ->assertJsonPath('data.orders.0.items.0.menu_item_id', $menuItem->id)
             ->assertJsonPath('data.orders.0.items.0.current_stock', 8)
             ->assertJsonPath('data.orders.0.items.0.is_available', true);
+    }
+
+    public function test_tracking_enforces_order_ownership_for_customers_and_guests(): void
+    {
+        $customerA = User::create([
+            'name' => 'Customer A',
+            'email' => 'customera@campus.edu.ph',
+            'password' => bcrypt('password123'),
+            'role' => 'customer',
+            'is_active' => true,
+        ]);
+        $customerC = User::create([
+            'name' => 'Customer C',
+            'email' => 'customerc@campus.edu.ph',
+            'password' => bcrypt('password123'),
+            'role' => 'customer',
+            'is_active' => true,
+        ]);
+
+        $tokenA = $customerA->createToken('auth_token')->plainTextToken;
+        $tokenC = $customerC->createToken('auth_token')->plainTextToken;
+        $menuItem = MenuItem::first();
+
+        // Queue #001: Guest Customer B
+        $guestOrderRes = $this->postJson('/api/v1/orders/checkout', [
+            'customer_name' => 'Guest B',
+            'payment_method' => 'counter_cash',
+            'items' => [['menu_item_id' => $menuItem->id, 'quantity' => 1]],
+        ]);
+        $guestOrderRes->assertStatus(201);
+        $guestUuid = $guestOrderRes->json('data.order_uuid');
+
+        // Queue #002: Logged-in Customer A
+        $customerAOrderRes = $this->withHeader('Authorization', "Bearer {$tokenA}")
+            ->postJson('/api/v1/orders/checkout', [
+                'customer_name' => 'Customer A',
+                'payment_method' => 'counter_cash',
+                'items' => [['menu_item_id' => $menuItem->id, 'quantity' => 1]],
+            ]);
+        $customerAOrderRes->assertStatus(201);
+        $customerAUuid = $customerAOrderRes->json('data.order_uuid');
+
+        // Queue #003: Logged-in Customer C
+        $this->app['auth']->forgetGuards();
+        $customerCOrderRes = $this->withHeader('Authorization', "Bearer {$tokenC}")
+            ->postJson('/api/v1/orders/checkout', [
+                'customer_name' => 'Customer C',
+                'payment_method' => 'counter_cash',
+                'items' => [['menu_item_id' => $menuItem->id, 'quantity' => 1]],
+            ]);
+        $customerCOrderRes->assertStatus(201);
+        $customerCUuid = $customerCOrderRes->json('data.order_uuid');
+
+        // 1. Logged-in Customer A can track their own Queue #002 & UUID
+        $this->app['auth']->forgetGuards();
+        $this->withHeader('Authorization', "Bearer {$tokenA}")
+            ->getJson('/api/v1/orders/lookup?queue_number=002')
+            ->assertStatus(200)
+            ->assertJsonPath('data.queue_number', '#002');
+        $this->withHeader('Authorization', "Bearer {$tokenA}")
+            ->getJson("/api/v1/orders/{$customerAUuid}")
+            ->assertStatus(200);
+
+        // 2. Logged-in Customer A CANNOT track Guest B's Queue #001 or UUID
+        $this->withHeader('Authorization', "Bearer {$tokenA}")
+            ->getJson('/api/v1/orders/lookup?queue_number=001')
+            ->assertStatus(404);
+        $this->withHeader('Authorization', "Bearer {$tokenA}")
+            ->getJson("/api/v1/orders/{$guestUuid}")
+            ->assertStatus(404);
+
+        // 3. Logged-in Customer A CANNOT track Customer C's Queue #003 or UUID
+        $this->withHeader('Authorization', "Bearer {$tokenA}")
+            ->getJson('/api/v1/orders/lookup?queue_number=003')
+            ->assertStatus(404);
+        $this->withHeader('Authorization', "Bearer {$tokenA}")
+            ->getJson("/api/v1/orders/{$customerCUuid}")
+            ->assertStatus(404);
+
+        // 4. Guest CAN track guest Queue #001 & UUID, CANNOT track customer orders
+        $this->app['auth']->forgetGuards();
+        $this->withHeaders(['Authorization' => ''])
+            ->getJson('/api/v1/orders/lookup?queue_number=001')
+            ->assertStatus(200)
+            ->assertJsonPath('data.queue_number', '#001');
+        $this->getJson("/api/v1/orders/{$guestUuid}")
+            ->assertStatus(200);
+        $this->getJson('/api/v1/orders/lookup?queue_number=002')
+            ->assertStatus(404);
+        $this->getJson("/api/v1/orders/{$customerAUuid}")
+            ->assertStatus(404);
+    }
+
+    public function test_admin_can_upload_gcash_qr_and_customers_can_fetch_it(): void
+    {
+        Storage::fake('public');
+
+        $admin = User::create([
+            'name' => 'Admin User',
+            'email' => 'admin.qr@campus.edu.ph',
+            'password' => bcrypt('password123'),
+            'role' => 'admin',
+            'is_active' => true,
+        ]);
+        $customer = User::create([
+            'name' => 'Customer User',
+            'email' => 'customer.qr@campus.edu.ph',
+            'password' => bcrypt('password123'),
+            'role' => 'customer',
+            'is_active' => true,
+        ]);
+
+        $this->getJson('/api/v1/payment/gcash-qr')
+            ->assertStatus(200)
+            ->assertJsonPath('data.gcash_qr_url', null);
+
+        $tinyPng = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==');
+
+        $customerToken = $customer->createToken('auth_token')->plainTextToken;
+        $this->withHeader('Authorization', "Bearer {$customerToken}")
+            ->post('/api/v1/admin/payment/gcash-qr', [
+                'qr_image' => UploadedFile::fake()->createWithContent('gcash-qr.png', $tinyPng),
+            ])
+            ->assertStatus(403);
+
+        $this->app['auth']->forgetGuards();
+        $adminToken = $admin->createToken('auth_token')->plainTextToken;
+        $uploadRes = $this->withHeader('Authorization', "Bearer {$adminToken}")
+            ->post('/api/v1/admin/payment/gcash-qr', [
+                'qr_image' => UploadedFile::fake()->createWithContent('gcash-qr.png', $tinyPng),
+            ]);
+
+        $uploadRes->assertStatus(200)->assertJsonPath('success', true);
+        $qrUrl = $uploadRes->json('data.gcash_qr_url');
+        $this->assertNotEmpty($qrUrl);
+
+        $this->getJson('/api/v1/payment/gcash-qr')
+            ->assertStatus(200)
+            ->assertJsonPath('data.gcash_qr_url', $qrUrl);
     }
 }

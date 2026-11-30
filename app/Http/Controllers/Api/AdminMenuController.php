@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Exceptions\CloudinaryException;
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
 use App\Models\AuditLog;
@@ -9,13 +10,20 @@ use App\Models\Category;
 use App\Models\MenuItem;
 use App\Models\OrderItem;
 use App\Services\CanteenCache;
+use App\Services\CloudinaryService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Throwable;
 
 class AdminMenuController extends Controller
 {
+    public function __construct(
+        protected CloudinaryService $cloudinary
+    ) {}
     /**
      * List all menu items for admin management with live today's ordered counts.
      */
@@ -60,45 +68,70 @@ class AdminMenuController extends Controller
             'is_active' => 'nullable|boolean',
             'description' => 'nullable|string|max:1000',
             'desc' => 'nullable|string|max:1000',
-            'image_url' => 'nullable|string|max:500',
-            'image' => 'nullable|image|mimes:jpeg,jpg,png,webp,gif|max:5120',
-        ]);
+            'image' => $this->menuImageValidationRules(),
+        ], $this->menuImageValidationMessages());
 
-        $categoryId = $this->resolveCategoryId($validated['category_id'] ?? null, $validated['category'] ?? null);
-
-        $imageUrl = $validated['image_url'] ?? null;
+        $uploadedImage = null;
         if ($request->hasFile('image')) {
-            $imageUrl = $this->storeMenuImage($request);
+            $file = $request->file('image');
+            if ($invalidResponse = $this->validateImageSignature($file)) {
+                return $invalidResponse;
+            }
+
+            try {
+                $uploadedImage = $this->cloudinary->uploadMenuImage($file);
+            } catch (CloudinaryException $e) {
+                return ApiResponse::error($e->getMessage(), $e->statusCode);
+            }
         }
 
+        $categoryId = $this->resolveCategoryId($validated['category_id'] ?? null, $validated['category'] ?? null);
         $quantity = (int) ($validated['quantity'] ?? $validated['current_stock'] ?? $validated['daily_stock_limit'] ?? 50);
         $stockLimit = (int) ($validated['daily_stock_limit'] ?? $quantity);
-
         $isActive = array_key_exists('is_active', $validated) ? (bool) $validated['is_active'] : true;
 
-        $menuItem = MenuItem::create([
-            'category_id' => $categoryId,
-            'name' => trim($validated['name']),
-            'description' => $validated['description'] ?? $validated['desc'] ?? null,
-            'price' => $validated['price'],
-            'daily_stock_limit' => $stockLimit,
-            'current_stock' => $quantity,
-            'is_sold_out' => $quantity <= 0,
-            'is_active' => $isActive,
-            'active_date' => $isActive ? Carbon::today()->toDateString() : null,
-            'image_url' => $imageUrl,
-        ]);
+        try {
+            $menuItem = DB::transaction(function () use ($validated, $categoryId, $quantity, $stockLimit, $isActive, $uploadedImage, $request) {
+                $item = new MenuItem([
+                    'category_id' => $categoryId,
+                    'name' => trim($validated['name']),
+                    'description' => $validated['description'] ?? $validated['desc'] ?? null,
+                    'price' => $validated['price'],
+                    'daily_stock_limit' => $stockLimit,
+                    'current_stock' => $quantity,
+                    'is_sold_out' => $quantity <= 0,
+                    'is_active' => $isActive,
+                    'active_date' => $isActive ? Carbon::today()->toDateString() : null,
+                    'image_url' => $uploadedImage['url'] ?? null,
+                ]);
+                $item->image_public_id = $uploadedImage['public_id'] ?? null;
+                $item->save();
+
+                AuditLog::create([
+                    'user_id' => $request->user()?->id,
+                    'action' => 'create_menu_item',
+                    'entity_type' => 'menu_items',
+                    'entity_id' => (string) $item->id,
+                    'details' => ['name' => $item->name, 'price' => $item->price, 'quantity' => $quantity],
+                    'ip_address' => $request->ip(),
+                ]);
+
+                return $item;
+            });
+        } catch (Throwable $e) {
+            Log::error('Failed to persist new menu item after Cloudinary upload.', [
+                'exception' => $e::class,
+                'message' => $e->getMessage(),
+            ]);
+
+            if (! empty($uploadedImage['public_id'])) {
+                $this->cloudinary->deleteMenuImage($uploadedImage['public_id']);
+            }
+
+            return ApiResponse::error('Failed to save menu item to the database. Please try again.', 500);
+        }
 
         $menuItem->load('category:id,name,slug');
-
-        AuditLog::create([
-            'user_id' => $request->user()?->id,
-            'action' => 'create_menu_item',
-            'entity_type' => 'menu_items',
-            'entity_id' => (string) $menuItem->id,
-            'details' => ['name' => $menuItem->name, 'price' => $menuItem->price, 'quantity' => $quantity],
-            'ip_address' => $request->ip(),
-        ]);
 
         return ApiResponse::success(
             $this->formatAdminItem($menuItem, 0),
@@ -126,21 +159,37 @@ class AdminMenuController extends Controller
             'is_active' => 'nullable|boolean',
             'description' => 'nullable|string|max:1000',
             'desc' => 'nullable|string|max:1000',
-            'image_url' => 'nullable|string|max:500',
             'remove_image' => 'nullable|boolean',
-            'image' => 'nullable|image|mimes:jpeg,jpg,png,webp,gif|max:5120',
-        ]);
+            'image' => $this->menuImageValidationRules(),
+        ], $this->menuImageValidationMessages());
+
+        $previousPublicId = $menuItem->image_public_id;
+        $uploadedImage = null;
+        $shouldRemoveOldImage = false;
+
+        if ($request->hasFile('image')) {
+            $file = $request->file('image');
+            if ($invalidResponse = $this->validateImageSignature($file)) {
+                return $invalidResponse;
+            }
+
+            try {
+                $uploadedImage = $this->cloudinary->uploadMenuImage($file, $menuItem->id);
+            } catch (CloudinaryException $e) {
+                return ApiResponse::error($e->getMessage(), $e->statusCode);
+            }
+
+            $menuItem->image_url = $uploadedImage['url'];
+            $menuItem->image_public_id = $uploadedImage['public_id'];
+            $shouldRemoveOldImage = ! empty($previousPublicId) && $previousPublicId !== $uploadedImage['public_id'];
+        } elseif (! empty($validated['remove_image'])) {
+            $menuItem->image_url = null;
+            $menuItem->image_public_id = null;
+            $shouldRemoveOldImage = ! empty($previousPublicId);
+        }
 
         if (! empty($validated['category']) || isset($validated['category_id'])) {
             $menuItem->category_id = $this->resolveCategoryId($validated['category_id'] ?? null, $validated['category'] ?? null);
-        }
-
-        if ($request->hasFile('image')) {
-            $menuItem->image_url = $this->storeMenuImage($request);
-        } elseif (! empty($validated['remove_image'])) {
-            $menuItem->image_url = null;
-        } elseif (array_key_exists('image_url', $validated)) {
-            $menuItem->image_url = $validated['image_url'];
         }
 
         if (isset($validated['name'])) {
@@ -179,17 +228,38 @@ class AdminMenuController extends Controller
             $menuItem->description = $validated['description'] ?? $validated['desc'];
         }
 
-        $menuItem->save();
-        $menuItem->load('category:id,name,slug');
+        try {
+            DB::transaction(function () use ($menuItem, $validated, $request) {
+                $menuItem->save();
 
-        AuditLog::create([
-            'user_id' => $request->user()?->id,
-            'action' => 'update_menu_item',
-            'entity_type' => 'menu_items',
-            'entity_id' => (string) $menuItem->id,
-            'details' => collect($validated)->except(['image'])->all(),
-            'ip_address' => $request->ip(),
-        ]);
+                AuditLog::create([
+                    'user_id' => $request->user()?->id,
+                    'action' => 'update_menu_item',
+                    'entity_type' => 'menu_items',
+                    'entity_id' => (string) $menuItem->id,
+                    'details' => collect($validated)->except(['image'])->all(),
+                    'ip_address' => $request->ip(),
+                ]);
+            });
+        } catch (Throwable $e) {
+            Log::error('Failed to persist updated menu item metadata.', [
+                'menu_item_id' => $menuItem->id,
+                'exception' => $e::class,
+                'message' => $e->getMessage(),
+            ]);
+
+            if (! empty($uploadedImage['public_id'])) {
+                $this->cloudinary->deleteMenuImage($uploadedImage['public_id'], $menuItem->id);
+            }
+
+            return ApiResponse::error('Failed to save menu item updates to the database. Please try again.', 500);
+        }
+
+        if ($shouldRemoveOldImage && ! empty($previousPublicId)) {
+            $this->cloudinary->deleteMenuImage($previousPublicId, $menuItem->id);
+        }
+
+        $menuItem->load('category:id,name,slug');
 
         $orderedToday = (int) OrderItem::query()
             ->join('orders', 'orders.id', '=', 'order_items.order_id')
@@ -282,24 +352,81 @@ class AdminMenuController extends Controller
     }
 
     /**
-     * Delete a menu item.
+     * Delete a menu item and clean up its managed Cloudinary image if present.
      */
     public function destroy(Request $request, int $id): JsonResponse
     {
         $menuItem = MenuItem::findOrFail($id);
         $itemName = $menuItem->name;
-        $menuItem->delete();
+        $imagePublicId = $menuItem->image_public_id;
 
-        AuditLog::create([
-            'user_id' => $request->user()?->id,
-            'action' => 'delete_menu_item',
-            'entity_type' => 'menu_items',
-            'entity_id' => (string) $id,
-            'details' => ['name' => $itemName],
-            'ip_address' => $request->ip(),
-        ]);
+        DB::transaction(function () use ($menuItem, $id, $itemName, $request) {
+            $menuItem->delete();
+
+            AuditLog::create([
+                'user_id' => $request->user()?->id,
+                'action' => 'delete_menu_item',
+                'entity_type' => 'menu_items',
+                'entity_id' => (string) $id,
+                'details' => ['name' => $itemName],
+                'ip_address' => $request->ip(),
+            ]);
+        });
+
+        if (! empty($imagePublicId)) {
+            $this->cloudinary->deleteMenuImage($imagePublicId, $id);
+        }
 
         return ApiResponse::success(null, 'Menu item deleted successfully');
+    }
+
+    /**
+     * Validation rules for optional menu item image uploads.
+     *
+     * @return list<string>
+     */
+    protected function menuImageValidationRules(): array
+    {
+        return [
+            'nullable',
+            'file',
+            'image',
+            'mimetypes:image/jpeg,image/png,image/webp',
+            'max:5120',
+        ];
+    }
+
+    /**
+     * Custom validation messages for menu item image uploads.
+     *
+     * @return array<string, string>
+     */
+    protected function menuImageValidationMessages(): array
+    {
+        return [
+            'image.image' => 'The selected file must be a valid image.',
+            'image.mimetypes' => 'Menu image must be a JPG, JPEG, PNG, or WebP image.',
+            'image.max' => 'Menu image must not exceed 5MB.',
+        ];
+    }
+
+    /**
+     * Verify actual raster image headers rather than trusting file extension or MIME string alone.
+     */
+    protected function validateImageSignature(UploadedFile $file): ?JsonResponse
+    {
+        $imageInfo = @getimagesize($file->getRealPath());
+        $allowedImageTypes = [IMAGETYPE_JPEG, IMAGETYPE_PNG, IMAGETYPE_WEBP];
+
+        if ($imageInfo === false || ! in_array($imageInfo[2], $allowedImageTypes, true)) {
+            return ApiResponse::error(
+                'Menu image must be a valid JPG, JPEG, PNG, or WebP image.',
+                422,
+                ['image' => ['Menu image must be a valid JPG, JPEG, PNG, or WebP image.']]
+            );
+        }
+
+        return null;
     }
 
     protected function resolveCategoryId(?int $categoryId, ?string $categoryName): int
@@ -318,13 +445,6 @@ class AdminMenuController extends Controller
         }
 
         return Category::first()?->id ?? 1;
-    }
-
-    protected function storeMenuImage(Request $request): string
-    {
-        $path = $request->file('image')->store('menu', 'public');
-
-        return $request->getSchemeAndHttpHost().'/api/v1/media/menu/'.basename($path);
     }
 
     /**

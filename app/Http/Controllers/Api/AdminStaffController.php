@@ -13,11 +13,11 @@ use Illuminate\Support\Facades\Hash;
 class AdminStaffController extends Controller
 {
     /**
-     * List all staff and admin accounts.
+     * List all staff accounts (excluding admin and customer accounts).
      */
     public function index(): JsonResponse
     {
-        $staff = User::whereIn('role', ['staff', 'admin'])
+        $staff = User::where('role', 'staff')
             ->orderBy('name')
             ->get(['id', 'uuid', 'name', 'email', 'phone_number', 'role', 'is_active', 'created_at']);
 
@@ -65,7 +65,7 @@ class AdminStaffController extends Controller
      */
     public function toggleActive(Request $request, int $id): JsonResponse
     {
-        $user = User::findOrFail($id);
+        $user = User::where('role', 'staff')->findOrFail($id);
         $user->is_active = ! $user->is_active;
         $user->save();
 

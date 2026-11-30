@@ -9,6 +9,8 @@ use App\Models\MenuItem;
 use App\Models\Order;
 use App\Models\OrderItem;
 use App\Models\PaymentRecord;
+use App\Models\User;
+use App\Services\CloudinaryService;
 use App\Services\QueueNumberService;
 use App\Services\StockHoldService;
 use Exception;
@@ -17,12 +19,14 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 
 class OrderController extends Controller
 {
     public function __construct(
         protected StockHoldService $stockHoldService,
-        protected QueueNumberService $queueNumberService
+        protected QueueNumberService $queueNumberService,
+        protected CloudinaryService $cloudinaryService
     ) {}
 
     /**
@@ -45,7 +49,7 @@ class OrderController extends Controller
             'payment_method' => 'required|string|in:gcash,counter_cash',
             'reference_number' => 'nullable|string|max:100',
             'ref_no' => 'nullable|string|max:100',
-            'proof_image' => 'nullable|image|max:10240', // Max 10MB
+            'proof_image' => 'nullable|image|mimes:jpeg,png,jpg,webp,jfif|max:10240', // Max 10MB
             'items' => 'required|array|min:1',
             'items.*.menu_item_id' => 'required_without:items.*.id|integer|exists:menu_items,id',
             'items.*.id' => 'sometimes|integer|exists:menu_items,id',
@@ -54,17 +58,23 @@ class OrderController extends Controller
         ]);
 
         $refNumber = $validated['reference_number'] ?? $validated['ref_no'] ?? null;
-        if ($validated['payment_method'] === 'gcash' && empty($refNumber) && ! $request->hasFile('proof_image')) {
-            return ApiResponse::error('GCash reference number or proof image is required.', 422, [
-                'reference_number' => ['Please provide a GCash reference number or proof screenshot.'],
+        if ($validated['payment_method'] === 'gcash' && ! $request->hasFile('proof_image')) {
+            return ApiResponse::error('GCash payment proof screenshot is required.', 422, [
+                'proof_image' => ['Please upload your GCash payment proof screenshot.'],
             ]);
         }
 
         try {
             $proofImageUrl = null;
             if ($request->hasFile('proof_image')) {
-                $path = $request->file('proof_image')->store('proofs', 'public');
-                $proofImageUrl = Storage::url($path);
+                $file = $request->file('proof_image');
+                if ($this->cloudinaryService->isConfigured()) {
+                    $uploaded = $this->cloudinaryService->uploadPaymentImage($file, 'payment-proofs', 'GCash payment proof');
+                    $proofImageUrl = $uploaded['url'];
+                } else {
+                    $path = $file->store('proofs', 'public');
+                    $proofImageUrl = $request->getSchemeAndHttpHost().'/api/v1/media/proofs/'.basename($path);
+                }
             }
 
             $authenticatedUser = $request->user('sanctum');
@@ -176,19 +186,91 @@ class OrderController extends Controller
     }
 
     /**
+     * Lookup an order for customer tracking by today's queue number or order ID/UUID.
+     */
+    public function lookup(Request $request): JsonResponse
+    {
+        $queueNumberInput = trim((string) $request->query('queue_number', ''));
+        $orderIdInput = trim((string) $request->query('order_id', ''));
+
+        if ($queueNumberInput === '' && $orderIdInput === '') {
+            return ApiResponse::error('Please provide a Queue Number or Order ID.', 422);
+        }
+
+        $query = Order::with([
+            'orderItems:id,order_id,item_name,quantity,unit_price,custom_notes',
+            'paymentRecord:id,order_id,method,status',
+            'stockHolds' => fn ($q) => $q->where('status', 'active'),
+        ]);
+        $this->applyTrackingAccessScope($query, $request->user('sanctum'));
+
+        $order = null;
+
+        if ($queueNumberInput !== '') {
+            $digits = ltrim($queueNumberInput, '#');
+            if (ctype_digit($digits) && (int) $digits > 0) {
+                $order = $query->whereDate('order_date', now()->toDateString())
+                    ->where('daily_queue_number', (int) $digits)
+                    ->orderByDesc('id')
+                    ->first();
+            }
+        } elseif (ctype_digit($orderIdInput)) {
+            $order = $query->where('id', (int) $orderIdInput)->first();
+        } elseif (Str::isUuid($orderIdInput)) {
+            $order = $query->where('uuid', $orderIdInput)->first();
+        }
+
+        if (! $order) {
+            return ApiResponse::error('Order not found. Please check your Queue Number or Order ID.', 404);
+        }
+
+        $hold = $order->stockHolds->first();
+        $secondsRemaining = $hold ? max(0, (int) floor(now()->diffInSeconds($hold->expires_at, false))) : 0;
+
+        return ApiResponse::success([
+            'order' => [
+                'id' => $order->id,
+                'uuid' => $order->uuid,
+                'daily_queue_number' => $order->daily_queue_number,
+                'formatted_queue_number' => $order->formatted_queue_number,
+                'status' => $order->status,
+                'customer_name' => $order->customer_name,
+                'total_amount' => $order->total_amount,
+                'created_at' => $order->created_at?->toIso8601String(),
+                'payment_record' => $order->paymentRecord ? [
+                    'method' => $order->paymentRecord->method,
+                    'status' => $order->paymentRecord->status,
+                ] : null,
+                'order_items' => $order->orderItems->map(fn ($item) => [
+                    'item_name' => $item->item_name,
+                    'quantity' => $item->quantity,
+                    'unit_price' => $item->unit_price,
+                    'custom_notes' => $item->custom_notes,
+                ])->values(),
+            ],
+            'queue_number' => $order->formatted_queue_number,
+            'hold_seconds_remaining' => $secondsRemaining,
+        ], 'Order details retrieved');
+    }
+
+    /**
      * Show order details by UUID or numeric ID using index-friendly lookup.
      */
-    public function show(string $id): JsonResponse
+    public function show(Request $request, string $id): JsonResponse
     {
         $query = Order::with([
             'orderItems.menuItem:id,name,image_url',
             'paymentRecord',
             'stockHolds' => fn ($q) => $q->where('status', 'active'),
         ]);
+        $this->applyTrackingAccessScope($query, $request->user('sanctum'));
 
-        $order = is_numeric($id)
-            ? $query->where('id', (int) $id)->first()
-            : $query->where('uuid', $id)->first();
+        $order = null;
+        if (ctype_digit($id)) {
+            $order = $query->where('id', (int) $id)->first();
+        } elseif (Str::isUuid($id)) {
+            $order = $query->where('uuid', $id)->first();
+        }
 
         if (! $order) {
             return ApiResponse::error('Order not found', 404);
@@ -202,5 +284,21 @@ class OrderController extends Controller
             'queue_number' => $order->formatted_queue_number,
             'hold_seconds_remaining' => $secondsRemaining,
         ], 'Order details retrieved');
+    }
+
+    /**
+     * Restrict order tracking visibility by requester authentication state.
+     */
+    private function applyTrackingAccessScope($query, ?User $authUser): void
+    {
+        if (! $authUser) {
+            $query->whereNull('user_id');
+
+            return;
+        }
+
+        if (! in_array($authUser->role, ['staff', 'admin'], true)) {
+            $query->where('user_id', $authUser->id);
+        }
     }
 }

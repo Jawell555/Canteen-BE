@@ -9,16 +9,18 @@ use App\Http\Controllers\Api\CustomerProfileController;
 use App\Http\Controllers\Api\FeedbackController;
 use App\Http\Controllers\Api\MenuController;
 use App\Http\Controllers\Api\OrderController;
+use App\Http\Controllers\Api\PaymentSettingController;
+use App\Http\Controllers\Api\ProfileController;
 use App\Http\Controllers\Api\StaffMenuController;
 use App\Http\Controllers\Api\StaffOrderController;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Storage;
 
 Route::prefix('v1')->group(function () {
-    // Public media serving for uploaded menu photos
-    Route::get('/media/menu/{filename}', function (string $filename) {
+    // Public media serving for uploaded menu, payment QR, and payment proof photos
+    Route::get('/media/{folder}/{filename}', function (string $folder, string $filename) {
         $safeName = basename($filename);
-        $path = Storage::disk('public')->path('menu/'.$safeName);
+        $path = Storage::disk('public')->path($folder.'/'.$safeName);
         if (! is_file($path)) {
             abort(404);
         }
@@ -26,17 +28,34 @@ Route::prefix('v1')->group(function () {
         return response()->file($path, [
             'Cache-Control' => 'public, max-age=31536000',
         ]);
-    })->where('filename', '[A-Za-z0-9._-]+');
+    })->where('folder', 'menu|payment|proofs')->where('filename', '[A-Za-z0-9._-]+');
+
+    Route::get('/payment/gcash-qr', [PaymentSettingController::class, 'showGcashQr']);
 
     // Authentication Routes
     Route::prefix('auth')->group(function () {
+        Route::post('/register/send-otp', [AuthController::class, 'sendRegistrationOtp'])
+            ->middleware('throttle:10,1');
         Route::post('/register', [AuthController::class, 'register']);
         Route::post('/login', [AuthController::class, 'login']);
+        Route::post('/forgot-password', [AuthController::class, 'forgotPassword'])
+            ->middleware('throttle:10,1');
+        Route::post('/reset-password', [AuthController::class, 'resetPassword'])
+            ->middleware('throttle:10,1');
 
         Route::middleware('auth:sanctum')->group(function () {
             Route::get('/me', [AuthController::class, 'me']);
             Route::post('/logout', [AuthController::class, 'logout']);
         });
+    });
+
+    // Authenticated User Profile & Photo Storage (Customer, Staff, Admin)
+    Route::prefix('profile')->middleware('auth:sanctum')->group(function () {
+        Route::get('/', [ProfileController::class, 'show']);
+        Route::patch('/', [ProfileController::class, 'update']);
+        Route::put('/', [ProfileController::class, 'update']);
+        Route::post('/photo', [ProfileController::class, 'uploadPhoto']);
+        Route::delete('/photo', [ProfileController::class, 'deletePhoto']);
     });
 
     // Menu Catalog Routes
@@ -48,6 +67,7 @@ Route::prefix('v1')->group(function () {
     // Orders & Checkout Routes
     Route::prefix('orders')->group(function () {
         Route::post('/checkout', [OrderController::class, 'checkout']);
+        Route::get('/lookup', [OrderController::class, 'lookup']);
         Route::get('/{id}', [OrderController::class, 'show']);
     });
 
@@ -77,6 +97,7 @@ Route::prefix('v1')->group(function () {
 
         Route::get('/reports/sales', [AdminReportController::class, 'sales']);
         Route::get('/audit-logs', [AdminReportController::class, 'auditLogs']);
+        Route::post('/payment/gcash-qr', [PaymentSettingController::class, 'updateGcashQr']);
     });
 
     // Feedback & Reviews (Phase 6 - T035)
