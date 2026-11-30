@@ -9,6 +9,7 @@ use App\Http\Controllers\Api\CustomerProfileController;
 use App\Http\Controllers\Api\FeedbackController;
 use App\Http\Controllers\Api\MenuController;
 use App\Http\Controllers\Api\OrderController;
+use App\Http\Controllers\Api\ProfileController;
 use App\Http\Controllers\Api\StaffMenuController;
 use App\Http\Controllers\Api\StaffOrderController;
 use Illuminate\Support\Facades\Route;
@@ -45,6 +46,15 @@ Route::prefix('v1')->group(function () {
         });
     });
 
+    // Authenticated User Profile & Photo Storage (Customer, Staff, Admin)
+    Route::prefix('profile')->middleware('auth:sanctum')->group(function () {
+        Route::get('/', [ProfileController::class, 'show']);
+        Route::patch('/', [ProfileController::class, 'update']);
+        Route::put('/', [ProfileController::class, 'update']);
+        Route::post('/photo', [ProfileController::class, 'uploadPhoto']);
+        Route::delete('/photo', [ProfileController::class, 'deletePhoto']);
+    });
+
     // Menu Catalog Routes
     Route::prefix('menu')->group(function () {
         Route::get('/categories', [MenuController::class, 'categories']);
@@ -54,6 +64,7 @@ Route::prefix('v1')->group(function () {
     // Orders & Checkout Routes
     Route::prefix('orders')->group(function () {
         Route::post('/checkout', [OrderController::class, 'checkout']);
+        Route::get('/lookup', [OrderController::class, 'lookup']);
         Route::get('/{id}', [OrderController::class, 'show']);
     });
 

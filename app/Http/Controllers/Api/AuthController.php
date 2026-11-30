@@ -35,13 +35,14 @@ class AuthController extends Controller
     public function sendRegistrationOtp(Request $request): JsonResponse
     {
         if ($request->filled('email')) {
-            $request->merge(['email' => strtolower(trim((string) $request->input('email')))]);
+            $request->merge([
+                'email' => strtolower(trim((string) $request->input('email'))),
+            ]);
         }
 
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'email' => 'required|string|email|max:255|unique:users,email',
-            'phone_number' => 'nullable|string|max:30',
             'password' => 'required|string|min:6|confirmed',
         ]);
 
@@ -184,7 +185,7 @@ class AuthController extends Controller
         $token = $user->createToken('auth_token')->plainTextToken;
 
         return ApiResponse::success([
-            'user' => $user,
+            'user' => $user->fresh(),
             'token' => $token,
         ], 'Registration successful', 201);
     }
