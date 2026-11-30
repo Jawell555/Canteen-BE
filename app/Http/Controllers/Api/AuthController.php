@@ -4,14 +4,17 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Mail\ForgotPasswordMail;
 use App\Mail\RegistrationOtpMail;
 use App\Models\EmailOtp;
 use App\Models\User;
+use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Str;
 use Throwable;
 
 class AuthController extends Controller
@@ -21,6 +24,10 @@ class AuthController extends Controller
     private const OTP_RESEND_COOLDOWN_SECONDS = 60;
 
     private const OTP_MAX_ATTEMPTS = 5;
+
+    private const RESET_EXPIRY_MINUTES = 60;
+
+    private const RESET_RESEND_COOLDOWN_SECONDS = 60;
 
     /**
      * Validate registration details and send a 6-digit OTP to the customer's email via SMTP.
@@ -232,5 +239,193 @@ class AuthController extends Controller
         }
 
         return ApiResponse::success(null, 'Logged out successfully');
+    }
+
+    /**
+     * Send a password reset confirmation link to the user's registered email.
+     */
+    public function forgotPassword(Request $request): JsonResponse
+    {
+        if ($request->filled('email')) {
+            $request->merge(['email' => strtolower(trim((string) $request->input('email')))]);
+        }
+
+        $validated = $request->validate([
+            'email' => 'required|string|email|max:255',
+        ]);
+
+        $email = $validated['email'];
+        $user = User::where('email', $email)->first();
+
+        if (! $user) {
+            return ApiResponse::error(
+                'We could not find an account with that email address.',
+                422,
+                ['email' => ['No account is registered with this email address.']]
+            );
+        }
+
+        if (! $user->is_active) {
+            return ApiResponse::error(
+                'Your account has been deactivated. Please contact support.',
+                403
+            );
+        }
+
+        $existing = DB::table('password_reset_tokens')->where('email', $email)->first();
+        if ($existing && $existing->created_at) {
+            $cooldownEndsAt = Carbon::parse($existing->created_at)->addSeconds(self::RESET_RESEND_COOLDOWN_SECONDS);
+            if ($cooldownEndsAt->isFuture()) {
+                $retryAfter = max(1, (int) ceil(now()->diffInSeconds($cooldownEndsAt, true)));
+
+                return ApiResponse::error(
+                    "Please wait {$retryAfter} seconds before requesting another password reset email.",
+                    429,
+                    ['email' => ["Please wait {$retryAfter}s before resending."]]
+                );
+            }
+        }
+
+        $token = Str::random(64);
+        $now = now();
+
+        DB::table('password_reset_tokens')->updateOrInsert(
+            ['email' => $email],
+            [
+                'token' => Hash::make($token),
+                'created_at' => $now,
+            ]
+        );
+
+        $frontendBase = $this->resolveFrontendBaseUrl($request);
+        $resetUrl = $frontendBase.'/reset-password?token='.urlencode($token).'&email='.urlencode($email);
+
+        try {
+            Mail::to($email)->send(new ForgotPasswordMail(
+                $resetUrl,
+                $user->name,
+                self::RESET_EXPIRY_MINUTES
+            ));
+        } catch (Throwable $e) {
+            report($e);
+            DB::table('password_reset_tokens')->where('email', $email)->delete();
+
+            return ApiResponse::error(
+                'Unable to send password reset email right now. Please try again later.',
+                500
+            );
+        }
+
+        return ApiResponse::success([
+            'email' => $email,
+            'expires_in_seconds' => self::RESET_EXPIRY_MINUTES * 60,
+            'resend_cooldown_seconds' => self::RESET_RESEND_COOLDOWN_SECONDS,
+        ], 'Password reset confirmation link sent to your email.');
+    }
+
+    /**
+     * Verify the reset token and update the user's password.
+     */
+    public function resetPassword(Request $request): JsonResponse
+    {
+        if ($request->filled('email')) {
+            $request->merge(['email' => strtolower(trim((string) $request->input('email')))]);
+        }
+
+        $validated = $request->validate([
+            'token' => 'required|string',
+            'email' => 'required|string|email|max:255',
+            'password' => 'required|string|min:6|confirmed',
+        ]);
+
+        $email = $validated['email'];
+        $token = $validated['token'];
+
+        $result = DB::transaction(function () use ($email, $token, $validated) {
+            $record = DB::table('password_reset_tokens')
+                ->where('email', $email)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $record) {
+                return ['error' => ApiResponse::error(
+                    'Invalid or expired password reset link. Please request a new one.',
+                    422,
+                    ['token' => ['No active password reset request found for this email.']]
+                )];
+            }
+
+            if ($record->created_at && Carbon::parse($record->created_at)->addMinutes(self::RESET_EXPIRY_MINUTES)->isPast()) {
+                DB::table('password_reset_tokens')->where('email', $email)->delete();
+
+                return ['error' => ApiResponse::error(
+                    'This password reset link has expired. Please request a new one.',
+                    422,
+                    ['token' => ['Password reset link expired.']]
+                )];
+            }
+
+            if (! Hash::check($token, $record->token)) {
+                return ['error' => ApiResponse::error(
+                    'Invalid password reset link. Please request a new one.',
+                    422,
+                    ['token' => ['The password reset token is invalid.']]
+                )];
+            }
+
+            $user = User::where('email', $email)->first();
+            if (! $user) {
+                return ['error' => ApiResponse::error(
+                    'Account not found for this email address.',
+                    422
+                )];
+            }
+
+            if (! $user->is_active) {
+                return ['error' => ApiResponse::error(
+                    'Your account has been deactivated. Please contact support.',
+                    403
+                )];
+            }
+
+            $user->password = $validated['password'];
+            $user->save();
+            $user->tokens()->delete();
+
+            DB::table('password_reset_tokens')->where('email', $email)->delete();
+
+            return ['user' => $user];
+        });
+
+        if (isset($result['error'])) {
+            return $result['error'];
+        }
+
+        return ApiResponse::success(
+            null,
+            'Your password has been updated successfully. You can now sign in with your new password.'
+        );
+    }
+
+    /**
+     * Resolve a safe frontend base URL for password reset links.
+     */
+    private function resolveFrontendBaseUrl(Request $request): string
+    {
+        $origin = rtrim((string) $request->header('Origin', ''), '/');
+        if ($origin !== '') {
+            $allowedOrigins = config('cors.allowed_origins', []);
+            if (in_array($origin, $allowedOrigins, true)) {
+                return $origin;
+            }
+
+            foreach (config('cors.allowed_origins_patterns', []) as $pattern) {
+                if (@preg_match('#'.$pattern.'#', $origin) === 1) {
+                    return $origin;
+                }
+            }
+        }
+
+        return rtrim((string) env('FRONTEND_URL', 'http://localhost:5173'), '/');
     }
 }

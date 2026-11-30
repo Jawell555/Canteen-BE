@@ -2,10 +2,12 @@
 
 namespace Tests\Feature;
 
+use App\Mail\ForgotPasswordMail;
 use App\Mail\RegistrationOtpMail;
 use App\Models\EmailOtp;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
 use Tests\TestCase;
 
@@ -166,6 +168,115 @@ class AuthTest extends TestCase
         ]);
 
         $response->assertStatus(403)
+            ->assertJsonPath('success', false);
+    }
+
+    public function test_customer_can_request_forgot_password_and_reset_password(): void
+    {
+        Mail::fake();
+
+        User::create([
+            'name' => 'Maria Santos',
+            'email' => 'maria.reset@example.com',
+            'password' => 'oldpass123',
+            'role' => 'customer',
+            'is_active' => true,
+        ]);
+
+        $forgotResponse = $this->withHeader('Origin', 'http://localhost:5173')
+            ->postJson('/api/v1/auth/forgot-password', [
+                'email' => 'maria.reset@example.com',
+            ]);
+
+        $forgotResponse->assertStatus(200)
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('data.email', 'maria.reset@example.com');
+
+        $capturedResetUrl = null;
+        Mail::assertSent(ForgotPasswordMail::class, function (ForgotPasswordMail $mail) use (&$capturedResetUrl) {
+            $capturedResetUrl = $mail->resetUrl;
+
+            return $mail->hasTo('maria.reset@example.com');
+        });
+
+        $this->assertNotNull($capturedResetUrl);
+        $this->assertStringStartsWith('http://localhost:5173/reset-password?', $capturedResetUrl);
+
+        parse_str((string) parse_url($capturedResetUrl, PHP_URL_QUERY), $query);
+        $this->assertNotEmpty($query['token'] ?? null);
+        $this->assertSame('maria.reset@example.com', $query['email'] ?? null);
+
+        $resetResponse = $this->postJson('/api/v1/auth/reset-password', [
+            'token' => $query['token'],
+            'email' => $query['email'],
+            'password' => 'newpass456',
+            'password_confirmation' => 'newpass456',
+        ]);
+
+        $resetResponse->assertStatus(200)
+            ->assertJsonPath('success', true);
+
+        $this->assertDatabaseMissing('password_reset_tokens', [
+            'email' => 'maria.reset@example.com',
+        ]);
+
+        $this->postJson('/api/v1/auth/login', [
+            'email' => 'maria.reset@example.com',
+            'password' => 'oldpass123',
+        ])->assertStatus(401);
+
+        $this->postJson('/api/v1/auth/login', [
+            'email' => 'maria.reset@example.com',
+            'password' => 'newpass456',
+        ])->assertStatus(200)->assertJsonPath('success', true);
+    }
+
+    public function test_forgot_password_rejects_unregistered_email(): void
+    {
+        Mail::fake();
+
+        $this->postJson('/api/v1/auth/forgot-password', [
+            'email' => 'unknown@example.com',
+        ])->assertStatus(422)
+            ->assertJsonPath('success', false);
+
+        Mail::assertNothingSent();
+    }
+
+    public function test_reset_password_rejects_invalid_and_expired_tokens(): void
+    {
+        Mail::fake();
+
+        User::create([
+            'name' => 'Juan Cruz',
+            'email' => 'juan.reset@example.com',
+            'password' => 'oldpass123',
+            'role' => 'customer',
+            'is_active' => true,
+        ]);
+
+        $this->postJson('/api/v1/auth/forgot-password', [
+            'email' => 'juan.reset@example.com',
+        ])->assertStatus(200);
+
+        $this->postJson('/api/v1/auth/reset-password', [
+            'token' => 'wrong-token-value',
+            'email' => 'juan.reset@example.com',
+            'password' => 'newpass456',
+            'password_confirmation' => 'newpass456',
+        ])->assertStatus(422)
+            ->assertJsonPath('success', false);
+
+        DB::table('password_reset_tokens')
+            ->where('email', 'juan.reset@example.com')
+            ->update(['created_at' => now()->subMinutes(61)]);
+
+        $this->postJson('/api/v1/auth/reset-password', [
+            'token' => 'any-token',
+            'email' => 'juan.reset@example.com',
+            'password' => 'newpass456',
+            'password_confirmation' => 'newpass456',
+        ])->assertStatus(422)
             ->assertJsonPath('success', false);
     }
 }
