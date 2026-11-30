@@ -315,10 +315,17 @@ class StaffAndAdminTest extends TestCase
 
     public function test_admin_can_manage_staff_accounts(): void
     {
-        // 1. List staff
-        $this->actingAs($this->adminUser)
+        // 1. List staff (only role = 'staff'; admin and customer accounts excluded)
+        $listResponse = $this->actingAs($this->adminUser)
             ->getJson('/api/v1/admin/staff')
-            ->assertStatus(200);
+            ->assertStatus(200)
+            ->assertJsonCount(1, 'data.staff')
+            ->assertJsonPath('data.staff.0.id', $this->staffUser->id)
+            ->assertJsonPath('data.staff.0.role', 'staff');
+
+        $returnedIds = collect($listResponse->json('data.staff'))->pluck('id')->all();
+        $this->assertNotContains($this->adminUser->id, $returnedIds);
+        $this->assertNotContains($this->customerUser->id, $returnedIds);
 
         // 2. Create staff
         $createResponse = $this->actingAs($this->adminUser)

@@ -16,17 +16,21 @@ class AuthController extends Controller
      */
     public function register(Request $request): JsonResponse
     {
+        if ($request->filled('email')) {
+            $request->merge([
+                'email' => strtolower(trim((string) $request->input('email'))),
+            ]);
+        }
+
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'email' => 'required|string|email|max:255|unique:users,email',
-            'phone_number' => 'nullable|string|max:30',
             'password' => 'required|string|min:6|confirmed',
         ]);
 
         $user = User::create([
             'name' => $validated['name'],
-            'email' => strtolower(trim($validated['email'])),
-            'phone_number' => $validated['phone_number'] ?? null,
+            'email' => $validated['email'],
             'password' => $validated['password'],
             'role' => 'customer',
             'is_active' => true,

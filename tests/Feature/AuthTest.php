@@ -15,7 +15,6 @@ class AuthTest extends TestCase
         $response = $this->postJson('/api/v1/auth/register', [
             'name' => 'Maria Santos',
             'email' => 'maria@example.com',
-            'phone_number' => '09987654321',
             'password' => 'secret123',
             'password_confirmation' => 'secret123',
         ]);
@@ -23,6 +22,7 @@ class AuthTest extends TestCase
         $response->assertStatus(201)
             ->assertJsonPath('success', true)
             ->assertJsonPath('data.user.email', 'maria@example.com')
+            ->assertJsonPath('data.user.phone_number', null)
             ->assertJsonPath('data.user.role', 'customer')
             ->assertJsonStructure([
                 'success',
@@ -35,8 +35,35 @@ class AuthTest extends TestCase
 
         $this->assertDatabaseHas('users', [
             'email' => 'maria@example.com',
+            'phone_number' => null,
             'role' => 'customer',
         ]);
+    }
+
+    public function test_customer_registration_requires_unique_valid_email(): void
+    {
+        $this->postJson('/api/v1/auth/register', [
+            'name' => 'Maria Santos',
+            'email' => 'maria@example.com',
+            'password' => 'secret123',
+            'password_confirmation' => 'secret123',
+        ])->assertStatus(201);
+
+        $this->postJson('/api/v1/auth/register', [
+            'name' => 'Maria Clone',
+            'email' => 'MARIA@example.com',
+            'password' => 'secret123',
+            'password_confirmation' => 'secret123',
+        ])->assertStatus(422)
+            ->assertJsonValidationErrors(['email']);
+
+        $this->postJson('/api/v1/auth/register', [
+            'name' => 'No Email',
+            'email' => 'not-an-email',
+            'password' => 'secret123',
+            'password_confirmation' => 'secret123',
+        ])->assertStatus(422)
+            ->assertJsonValidationErrors(['email']);
     }
 
     public function test_user_can_login_and_retrieve_profile(): void

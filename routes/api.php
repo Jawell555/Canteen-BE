@@ -48,6 +48,7 @@ Route::prefix('v1')->group(function () {
     // Orders & Checkout Routes
     Route::prefix('orders')->group(function () {
         Route::post('/checkout', [OrderController::class, 'checkout']);
+        Route::get('/lookup', [OrderController::class, 'lookup']);
         Route::get('/{id}', [OrderController::class, 'show']);
     });
 

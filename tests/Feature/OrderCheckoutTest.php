@@ -179,4 +179,91 @@ class OrderCheckoutTest extends TestCase
             ->assertJsonPath('data.orders.0.items.0.current_stock', 8)
             ->assertJsonPath('data.orders.0.items.0.is_available', true);
     }
+
+    public function test_tracking_enforces_order_ownership_for_customers_and_guests(): void
+    {
+        $customerA = User::create([
+            'name' => 'Customer A',
+            'email' => 'customera@campus.edu.ph',
+            'password' => bcrypt('password123'),
+            'role' => 'customer',
+            'is_active' => true,
+        ]);
+        $customerC = User::create([
+            'name' => 'Customer C',
+            'email' => 'customerc@campus.edu.ph',
+            'password' => bcrypt('password123'),
+            'role' => 'customer',
+            'is_active' => true,
+        ]);
+
+        $tokenA = $customerA->createToken('auth_token')->plainTextToken;
+        $tokenC = $customerC->createToken('auth_token')->plainTextToken;
+        $menuItem = MenuItem::first();
+
+        // Queue #001: Guest Customer B
+        $guestOrderRes = $this->postJson('/api/v1/orders/checkout', [
+            'customer_name' => 'Guest B',
+            'payment_method' => 'counter_cash',
+            'items' => [['menu_item_id' => $menuItem->id, 'quantity' => 1]],
+        ]);
+        $guestOrderRes->assertStatus(201);
+        $guestUuid = $guestOrderRes->json('data.order_uuid');
+
+        // Queue #002: Logged-in Customer A
+        $customerAOrderRes = $this->withHeader('Authorization', "Bearer {$tokenA}")
+            ->postJson('/api/v1/orders/checkout', [
+                'customer_name' => 'Customer A',
+                'payment_method' => 'counter_cash',
+                'items' => [['menu_item_id' => $menuItem->id, 'quantity' => 1]],
+            ]);
+        $customerAOrderRes->assertStatus(201);
+        $customerAUuid = $customerAOrderRes->json('data.order_uuid');
+
+        // Queue #003: Logged-in Customer C
+        $customerCOrderRes = $this->withHeader('Authorization', "Bearer {$tokenC}")
+            ->postJson('/api/v1/orders/checkout', [
+                'customer_name' => 'Customer C',
+                'payment_method' => 'counter_cash',
+                'items' => [['menu_item_id' => $menuItem->id, 'quantity' => 1]],
+            ]);
+        $customerCOrderRes->assertStatus(201);
+        $customerCUuid = $customerCOrderRes->json('data.order_uuid');
+
+        // 1. Logged-in Customer A can track their own Queue #002 & UUID
+        $this->withHeader('Authorization', "Bearer {$tokenA}")
+            ->getJson('/api/v1/orders/lookup?queue_number=002')
+            ->assertStatus(200)
+            ->assertJsonPath('data.queue_number', '#002');
+        $this->withHeader('Authorization', "Bearer {$tokenA}")
+            ->getJson("/api/v1/orders/{$customerAUuid}")
+            ->assertStatus(200);
+
+        // 2. Logged-in Customer A CANNOT track Guest B's Queue #001 or UUID
+        $this->withHeader('Authorization', "Bearer {$tokenA}")
+            ->getJson('/api/v1/orders/lookup?queue_number=001')
+            ->assertStatus(404);
+        $this->withHeader('Authorization', "Bearer {$tokenA}")
+            ->getJson("/api/v1/orders/{$guestUuid}")
+            ->assertStatus(404);
+
+        // 3. Logged-in Customer A CANNOT track Customer C's Queue #003 or UUID
+        $this->withHeader('Authorization', "Bearer {$tokenA}")
+            ->getJson('/api/v1/orders/lookup?queue_number=003')
+            ->assertStatus(404);
+        $this->withHeader('Authorization', "Bearer {$tokenA}")
+            ->getJson("/api/v1/orders/{$customerCUuid}")
+            ->assertStatus(404);
+
+        // 4. Guest CAN track guest Queue #001 & UUID, CANNOT track customer orders
+        $this->getJson('/api/v1/orders/lookup?queue_number=001')
+            ->assertStatus(200)
+            ->assertJsonPath('data.queue_number', '#001');
+        $this->getJson("/api/v1/orders/{$guestUuid}")
+            ->assertStatus(200);
+        $this->getJson('/api/v1/orders/lookup?queue_number=002')
+            ->assertStatus(404);
+        $this->getJson("/api/v1/orders/{$customerAUuid}")
+            ->assertStatus(404);
+    }
 }
