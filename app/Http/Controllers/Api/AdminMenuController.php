@@ -24,6 +24,7 @@ class AdminMenuController extends Controller
     public function __construct(
         protected CloudinaryService $cloudinary
     ) {}
+
     /**
      * List all menu items for admin management with live today's ordered counts.
      */

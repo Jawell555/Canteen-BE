@@ -9,6 +9,7 @@ use App\Services\CloudinaryService;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
@@ -44,6 +45,38 @@ class ProfileController extends Controller
         return ApiResponse::success([
             'user' => $user->fresh(),
         ], 'Profile updated successfully');
+    }
+
+    /**
+     * Change the authenticated user's password after verifying current password.
+     */
+    public function changePassword(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'current_password' => 'required|string',
+            'password' => 'required|string|min:8|confirmed',
+        ]);
+
+        $user = $request->user();
+
+        if (! Hash::check($validated['current_password'], $user->password)) {
+            return ApiResponse::error(
+                'Your current password is incorrect.',
+                422,
+                ['current_password' => ['Your current password is incorrect.']]
+            );
+        }
+
+        $user->password = $validated['password'];
+        $user->save();
+
+        // Revoke other active tokens while preserving the current session token
+        $currentTokenId = $user->currentAccessToken()?->id;
+        if ($currentTokenId) {
+            $user->tokens()->where('id', '!=', $currentTokenId)->delete();
+        }
+
+        return ApiResponse::success(null, 'Password updated successfully.');
     }
 
     /**

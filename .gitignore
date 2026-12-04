@@ -9,6 +9,7 @@ yarn-error.log*
 
 # Environment & Secrets
 .env
+.env.local
 .env.backup
 .env.production
 .env.*.local

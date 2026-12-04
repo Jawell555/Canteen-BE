@@ -117,7 +117,7 @@ class OrderCheckoutTest extends TestCase
             ],
         ]);
 
-        $response->assertStatus(400)
+        $response->assertStatus(409)
             ->assertJsonPath('success', false);
     }
 
@@ -215,11 +215,15 @@ class OrderCheckoutTest extends TestCase
         // Queue #001: Guest Customer B
         $guestOrderRes = $this->postJson('/api/v1/orders/checkout', [
             'customer_name' => 'Guest B',
+            'customer_phone' => '09179998888',
             'payment_method' => 'counter_cash',
             'items' => [['menu_item_id' => $menuItem->id, 'quantity' => 1]],
         ]);
         $guestOrderRes->assertStatus(201);
         $guestUuid = $guestOrderRes->json('data.order_uuid');
+        $guestId = $guestOrderRes->json('data.order.id');
+        $guestToken = $guestOrderRes->json('data.guest_token');
+        $this->assertNotEmpty($guestToken);
 
         // Queue #002: Logged-in Customer A
         $customerAOrderRes = $this->withHeader('Authorization', "Bearer {$tokenA}")
@@ -268,17 +272,36 @@ class OrderCheckoutTest extends TestCase
             ->getJson("/api/v1/orders/{$customerCUuid}")
             ->assertStatus(404);
 
-        // 4. Guest CAN track guest Queue #001 & UUID, CANNOT track customer orders
+        // 4. C-01: Guest WITHOUT X-Guest-Token CANNOT enumerate guest orders
         $this->app['auth']->forgetGuards();
         $this->withHeaders(['Authorization' => ''])
             ->getJson('/api/v1/orders/lookup?queue_number=001')
-            ->assertStatus(200)
-            ->assertJsonPath('data.queue_number', '#001');
-        $this->getJson("/api/v1/orders/{$guestUuid}")
-            ->assertStatus(200);
-        $this->getJson('/api/v1/orders/lookup?queue_number=002')
             ->assertStatus(404);
-        $this->getJson("/api/v1/orders/{$customerAUuid}")
+        $this->withHeaders(['Authorization' => ''])
+            ->getJson("/api/v1/orders/{$guestUuid}")
+            ->assertStatus(404);
+
+        // 5. C-01: Guest WITH matching X-Guest-Token CAN track UUID & Queue #001 (without PII),
+        //    CANNOT track by sequential numeric ID, and CANNOT track customer orders
+        $this->withHeaders(['Authorization' => '', 'X-Guest-Token' => $guestToken])
+            ->getJson('/api/v1/orders/lookup?queue_number=001')
+            ->assertStatus(200)
+            ->assertJsonPath('data.queue_number', '#001')
+            ->assertJsonMissingPath('data.order.customer_phone')
+            ->assertJsonMissingPath('data.order.guest_token');
+        $this->withHeaders(['Authorization' => '', 'X-Guest-Token' => $guestToken])
+            ->getJson("/api/v1/orders/{$guestUuid}")
+            ->assertStatus(200)
+            ->assertJsonMissingPath('data.order.customer_phone')
+            ->assertJsonMissingPath('data.order.guest_token');
+        $this->withHeaders(['Authorization' => '', 'X-Guest-Token' => $guestToken])
+            ->getJson("/api/v1/orders/{$guestId}")
+            ->assertStatus(404);
+        $this->withHeaders(['Authorization' => '', 'X-Guest-Token' => $guestToken])
+            ->getJson('/api/v1/orders/lookup?queue_number=002')
+            ->assertStatus(404);
+        $this->withHeaders(['Authorization' => '', 'X-Guest-Token' => $guestToken])
+            ->getJson("/api/v1/orders/{$customerAUuid}")
             ->assertStatus(404);
     }
 

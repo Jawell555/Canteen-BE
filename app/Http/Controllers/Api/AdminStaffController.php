@@ -34,17 +34,16 @@ class AdminStaffController extends Controller
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'email' => 'required|email|max:255|unique:users,email',
-            'password' => 'required|string|min:6',
+            'password' => 'required|string|min:8',
             'phone_number' => 'nullable|string|max:30',
-            'role' => 'nullable|string|in:staff,admin',
         ]);
 
         $user = User::create([
-            'name' => $validated['name'],
+            'name' => trim($validated['name']),
             'email' => strtolower(trim($validated['email'])),
             'phone_number' => $validated['phone_number'] ?? null,
             'password' => Hash::make($validated['password']),
-            'role' => $validated['role'] ?? 'staff',
+            'role' => 'staff',
             'is_active' => true,
         ]);
 
@@ -57,7 +56,16 @@ class AdminStaffController extends Controller
             'ip_address' => $request->ip(),
         ]);
 
-        return ApiResponse::success($user, 'Staff account created successfully', 201);
+        return ApiResponse::success([
+            'id' => $user->id,
+            'uuid' => $user->uuid,
+            'name' => $user->name,
+            'email' => $user->email,
+            'phone_number' => $user->phone_number,
+            'role' => $user->role,
+            'is_active' => (bool) $user->is_active,
+            'created_at' => $user->created_at?->toIso8601String(),
+        ], 'Staff account created successfully', 201);
     }
 
     /**

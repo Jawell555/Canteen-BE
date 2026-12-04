@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Exceptions\CloudinaryException;
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
 use App\Models\AppSetting;
@@ -37,16 +38,31 @@ class PaymentSettingController extends Controller
     public function updateGcashQr(Request $request): JsonResponse
     {
         $request->validate([
-            'qr_image' => 'required|image|mimes:jpeg,png,jpg,webp,jfif|max:5120',
+            'qr_image' => 'required|image|mimes:jpeg,png,jpg,webp|max:5120',
         ]);
 
         $file = $request->file('qr_image');
+        $imageInfo = @getimagesize($file->getRealPath());
+        $allowedImageTypes = [IMAGETYPE_JPEG, IMAGETYPE_PNG, IMAGETYPE_WEBP];
+
+        if ($imageInfo === false || ! in_array($imageInfo[2], $allowedImageTypes, true)) {
+            return ApiResponse::error(
+                'GCash QR code must be a valid JPEG, PNG, or WebP image.',
+                422,
+                ['qr_image' => ['GCash QR code must be a valid JPEG, PNG, or WebP image.']]
+            );
+        }
+
         $existing = AppSetting::find(self::GCASH_QR_KEY);
         $previousValue = $existing?->value;
         $previousPublicId = $existing?->public_id;
 
         if ($this->cloudinaryService->isConfigured()) {
-            $uploaded = $this->cloudinaryService->uploadPaymentImage($file, 'payment-qr', 'GCash QR code');
+            try {
+                $uploaded = $this->cloudinaryService->uploadPaymentImage($file, 'payment-qr', 'GCash QR code');
+            } catch (CloudinaryException $e) {
+                return ApiResponse::error($e->getMessage(), $e->statusCode);
+            }
             $url = $uploaded['url'];
             $publicId = $uploaded['public_id'];
         } else {

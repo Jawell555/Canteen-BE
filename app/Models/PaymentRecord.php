@@ -15,6 +15,8 @@ class PaymentRecord extends Model
         'order_id',
         'method',
         'amount',
+        'cash_received',
+        'change_amount',
         'reference_number',
         'proof_image_url',
         'status',
@@ -27,6 +29,8 @@ class PaymentRecord extends Model
     {
         return [
             'amount' => 'decimal:2',
+            'cash_received' => 'decimal:2',
+            'change_amount' => 'decimal:2',
             'verified_at' => 'datetime',
         ];
     }

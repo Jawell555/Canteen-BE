@@ -96,7 +96,8 @@ class FeedbackTest extends TestCase
             'comment' => 'Delicious chicken inasal! Handover was swift.',
         ];
 
-        $response = $this->postJson('/api/v1/feedback', $payload);
+        $response = $this->withHeader('X-Guest-Token', 'guest_token_test_abc')
+            ->postJson('/api/v1/feedback', $payload);
 
         $response->assertStatus(200)
             ->assertJsonPath('success', true)
@@ -120,20 +121,22 @@ class FeedbackTest extends TestCase
 
     public function test_duplicate_feedback_on_same_order_is_rejected(): void
     {
-        // First submission succeeds
-        $firstResponse = $this->postJson('/api/v1/feedback', [
-            'order_id' => $this->completedOrder->id,
-            'rating' => 4,
-            'comments' => 'First review',
-        ]);
+        // First submission succeeds with valid guest token & UUID
+        $firstResponse = $this->withHeader('X-Guest-Token', 'guest_token_test_abc')
+            ->postJson('/api/v1/feedback', [
+                'order_id' => $this->completedOrder->uuid,
+                'rating' => 4,
+                'comments' => 'First review',
+            ]);
         $firstResponse->assertStatus(200);
 
-        // Second submission using order UUID
-        $duplicateResponse = $this->postJson('/api/v1/feedback', [
-            'order_id' => $this->completedOrder->uuid,
-            'rating' => 5,
-            'comments' => 'Duplicate attempt review',
-        ]);
+        // Second submission using order UUID is rejected
+        $duplicateResponse = $this->withHeader('X-Guest-Token', 'guest_token_test_abc')
+            ->postJson('/api/v1/feedback', [
+                'order_id' => $this->completedOrder->uuid,
+                'rating' => 5,
+                'comments' => 'Duplicate attempt review',
+            ]);
 
         $duplicateResponse->assertStatus(422)
             ->assertJsonPath('success', false);
@@ -144,36 +147,40 @@ class FeedbackTest extends TestCase
     public function test_feedback_rating_must_be_between_1_and_5(): void
     {
         // Rating below 1
-        $lowResponse = $this->postJson('/api/v1/feedback', [
-            'order_id' => $this->completedOrder->id,
-            'rating' => 0,
-            'comments' => 'Too low',
-        ]);
+        $lowResponse = $this->withHeader('X-Guest-Token', 'guest_token_test_abc')
+            ->postJson('/api/v1/feedback', [
+                'order_id' => $this->completedOrder->uuid,
+                'rating' => 0,
+                'comments' => 'Too low',
+            ]);
         $lowResponse->assertStatus(422)
             ->assertJsonPath('success', false);
 
         // Rating above 5
-        $highResponse = $this->postJson('/api/v1/feedback', [
-            'order_id' => $this->completedOrder->id,
-            'rating' => 6,
-            'comments' => 'Too high',
-        ]);
+        $highResponse = $this->withHeader('X-Guest-Token', 'guest_token_test_abc')
+            ->postJson('/api/v1/feedback', [
+                'order_id' => $this->completedOrder->uuid,
+                'rating' => 6,
+                'comments' => 'Too high',
+            ]);
         $highResponse->assertStatus(422)
             ->assertJsonPath('success', false);
 
         // Feedback on pending order rejected
-        $pendingResponse = $this->postJson('/api/v1/feedback', [
-            'order_id' => $this->pendingOrder->id,
-            'rating' => 5,
-        ]);
+        $pendingResponse = $this->withHeader('X-Guest-Token', 'guest_token_test_xyz')
+            ->postJson('/api/v1/feedback', [
+                'order_id' => $this->pendingOrder->uuid,
+                'rating' => 5,
+            ]);
         $pendingResponse->assertStatus(422)
             ->assertJsonPath('success', false);
 
         // Feedback on non-existent order rejected with 404
-        $notFoundResponse = $this->postJson('/api/v1/feedback', [
-            'order_id' => 999999,
-            'rating' => 5,
-        ]);
+        $notFoundResponse = $this->withHeader('X-Guest-Token', 'guest_token_test_abc')
+            ->postJson('/api/v1/feedback', [
+                'order_id' => (string) Str::uuid(),
+                'rating' => 5,
+            ]);
         $notFoundResponse->assertStatus(404)
             ->assertJsonPath('success', false);
     }

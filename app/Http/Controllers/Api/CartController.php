@@ -210,7 +210,7 @@ class CartController extends Controller
     public function merge(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'items' => 'required|array',
+            'items' => 'required|array|max:100',
             'items.*.menu_item_id' => 'required|integer|exists:menu_items,id',
             'items.*.quantity' => 'required|integer|min:1|max:500',
             'items.*.custom_notes' => 'nullable|string|max:500',

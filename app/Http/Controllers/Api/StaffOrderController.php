@@ -6,12 +6,22 @@ use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
 use App\Models\AuditLog;
 use App\Models\Order;
+use App\Services\CanteenCache;
 use App\Services\StockHoldService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class StaffOrderController extends Controller
 {
+    private const ALLOWED_TRANSITIONS = [
+        'pending' => ['preparing', 'cancelled'],
+        'preparing' => ['ready', 'cancelled'],
+        'ready' => ['completed', 'cancelled'],
+        'completed' => [],
+        'cancelled' => [],
+    ];
+
     public function __construct(
         protected StockHoldService $stockHoldService
     ) {}
@@ -21,23 +31,30 @@ class StaffOrderController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
-        $this->stockHoldService->releaseExpiredCashHolds(5);
+        // Throttle lazy hold cleanup across polling tablets (max once per 30s)
+        $cacheStore = CanteenCache::store();
+        if (! $cacheStore->has('canteena:holds:last_sweep')) {
+            $cacheStore->put('canteena:holds:last_sweep', true, 30);
+            $this->stockHoldService->releaseExpiredCashHolds(5);
+        }
+
+        $limit = min(150, max(1, $request->integer('limit', 150)));
 
         $query = Order::with([
             'orderItems.menuItem:id,name',
-            'paymentRecord:id,order_id,method,status,amount,reference_number,proof_image_url',
+            'paymentRecord:id,order_id,method,status,amount,cash_received,change_amount,reference_number,proof_image_url',
             'stockHolds' => fn ($q) => $q->where('status', 'active'),
         ])->latest();
 
         if ($request->filled('status')) {
-            $statuses = explode(',', (string) $request->query('status'));
-            $query->whereIn('status', $statuses);
+            $statuses = array_filter(array_map('trim', explode(',', (string) $request->query('status'))));
+            $query->whereIn('status', $statuses)->limit($limit);
         } else {
             // Keep polling fast at scale: always include all active queue orders plus recent finished orders
             $query->where(function ($q) {
                 $q->whereIn('status', ['pending', 'preparing', 'ready'])
                     ->orWhere('order_date', '>=', now()->subDays(2)->toDateString());
-            })->limit(150);
+            })->limit($limit);
         }
 
         $orders = $query->get()->map(function ($order) {
@@ -63,12 +80,16 @@ class StaffOrderController extends Controller
                 'method' => $order->paymentRecord->method,
                 'status' => $order->paymentRecord->status,
                 'amount' => (float) ($order->paymentRecord->amount ?: $order->total_amount),
+                'cash_received' => $order->paymentRecord->cash_received !== null ? (float) $order->paymentRecord->cash_received : null,
+                'change_amount' => $order->paymentRecord->change_amount !== null ? (float) $order->paymentRecord->change_amount : null,
                 'reference_number' => $order->paymentRecord->reference_number,
                 'proof_image_url' => $order->paymentRecord->proof_image_url,
             ] : [
                 'method' => 'counter_cash',
                 'status' => 'unverified',
                 'amount' => (float) $order->total_amount,
+                'cash_received' => null,
+                'change_amount' => null,
                 'reference_number' => null,
                 'proof_image_url' => null,
             ];
@@ -97,7 +118,7 @@ class StaffOrderController extends Controller
     }
 
     /**
-     * Advance order status: pending -> preparing -> ready -> completed
+     * Advance order status enforcing strict state transitions: pending -> preparing -> ready -> completed.
      */
     public function updateStatus(Request $request, string $id): JsonResponse
     {
@@ -105,70 +126,134 @@ class StaffOrderController extends Controller
             'status' => 'required|string|in:pending,preparing,ready,completed,cancelled',
         ]);
 
-        $order = $this->resolveOrderOrFail($id);
-        $order->status = $validated['status'];
+        $targetStatus = $validated['status'];
 
-        if ($validated['status'] === 'completed') {
-            $order->completed_at = now();
+        $result = DB::transaction(function () use ($id, $targetStatus) {
+            $order = $this->resolveOrderForUpdateOrFail($id);
+
+            if ($order->status === $targetStatus) {
+                return ['order' => $order];
+            }
+
+            $allowed = self::ALLOWED_TRANSITIONS[$order->status] ?? [];
+            if (! in_array($targetStatus, $allowed, true)) {
+                return [
+                    'error' => ApiResponse::error(
+                        "Cannot transition order from '{$order->status}' to '{$targetStatus}'.",
+                        409
+                    ),
+                ];
+            }
+
+            $order->status = $targetStatus;
+            if ($targetStatus === 'completed') {
+                $order->completed_at = $order->completed_at ?? now();
+            }
+            $order->save();
+
+            return ['order' => $order];
+        });
+
+        if (isset($result['error'])) {
+            return $result['error'];
         }
 
-        $order->save();
-
-        return ApiResponse::success($order, 'Order status updated to '.$validated['status']);
+        return ApiResponse::success($result['order'], 'Order status updated to '.$targetStatus);
     }
 
     /**
-     * Verify GCash proof or Cash payment, commit stock holds.
+     * Verify GCash proof or Cash payment, validate/store cash received & sukli, and commit stock holds.
      */
     public function verifyPayment(Request $request, string $id): JsonResponse
     {
         $validated = $request->validate([
             'action' => 'required|string|in:verify,reject',
             'reason' => 'nullable|string|max:500',
+            'cash_received' => 'nullable|numeric|min:0',
         ]);
 
-        $order = $this->resolveOrderOrFail($id, ['paymentRecord', 'stockHolds']);
+        $result = DB::transaction(function () use ($request, $id, $validated) {
+            $order = $this->resolveOrderForUpdateOrFail($id, ['paymentRecord', 'stockHolds']);
 
-        if ($validated['action'] === 'verify') {
+            if ($order->status !== 'pending') {
+                return [
+                    'error' => ApiResponse::error(
+                        "Order is already '{$order->status}' and cannot be verified or rejected again.",
+                        409
+                    ),
+                ];
+            }
+
+            if ($validated['action'] === 'verify') {
+                $cashReceived = isset($validated['cash_received']) ? round((float) $validated['cash_received'], 2) : null;
+                $orderTotal = round((float) $order->total_amount, 2);
+
+                if ($cashReceived !== null && $cashReceived < $orderTotal) {
+                    return [
+                        'error' => ApiResponse::error(
+                            'Cash received must be greater than or equal to the order total.',
+                            422,
+                            ['cash_received' => ['Cash received is less than the order total.']]
+                        ),
+                    ];
+                }
+
+                $changeAmount = $cashReceived !== null ? round($cashReceived - $orderTotal, 2) : null;
+
+                if ($order->paymentRecord) {
+                    $order->paymentRecord->status = 'verified';
+                    $order->paymentRecord->verified_by_user_id = $request->user()?->id;
+                    $order->paymentRecord->verified_at = now();
+                    if ($cashReceived !== null) {
+                        $order->paymentRecord->cash_received = $cashReceived;
+                        $order->paymentRecord->change_amount = $changeAmount;
+                    }
+                    $order->paymentRecord->save();
+                }
+
+                $order->status = 'preparing';
+                $order->save();
+
+                $this->stockHoldService->commitHolds($order);
+
+                return [
+                    'order' => $order->fresh(['paymentRecord']),
+                    'message' => 'Payment verified and stock holds committed',
+                ];
+            }
+
             if ($order->paymentRecord) {
-                $order->paymentRecord->status = 'verified';
-                $order->paymentRecord->verified_by_user_id = $request->user()?->id;
-                $order->paymentRecord->verified_at = now();
+                $order->paymentRecord->status = 'rejected';
+                $order->paymentRecord->rejection_reason = $validated['reason'] ?? 'Payment rejected by staff';
                 $order->paymentRecord->save();
             }
 
-            if ($order->status === 'pending') {
-                $order->status = 'preparing';
-                $order->save();
-            }
+            $order->status = 'cancelled';
+            $order->cancellation_reason = $validated['reason'] ?? 'Payment rejected';
+            $order->save();
 
-            $this->stockHoldService->commitHolds($order);
+            $this->stockHoldService->releaseOrderHolds($order);
 
-            return ApiResponse::success($order, 'Payment verified and stock holds committed');
+            AuditLog::create([
+                'user_id' => $request->user()?->id,
+                'action' => 'reject_payment',
+                'entity_type' => 'orders',
+                'entity_id' => (string) $order->id,
+                'details' => ['reason' => $validated['reason'] ?? 'Payment rejected'],
+                'ip_address' => $request->ip(),
+            ]);
+
+            return [
+                'order' => $order->fresh(['paymentRecord']),
+                'message' => 'Payment rejected and stock holds released',
+            ];
+        });
+
+        if (isset($result['error'])) {
+            return $result['error'];
         }
 
-        if ($order->paymentRecord) {
-            $order->paymentRecord->status = 'rejected';
-            $order->paymentRecord->rejection_reason = $validated['reason'] ?? 'Payment rejected by staff';
-            $order->paymentRecord->save();
-        }
-
-        $order->status = 'cancelled';
-        $order->cancellation_reason = $validated['reason'] ?? 'Payment rejected';
-        $order->save();
-
-        $this->stockHoldService->releaseOrderHolds($order);
-
-        AuditLog::create([
-            'user_id' => $request->user()?->id,
-            'action' => 'reject_payment',
-            'entity_type' => 'orders',
-            'entity_id' => (string) $order->id,
-            'details' => ['reason' => $validated['reason'] ?? 'Payment rejected'],
-            'ip_address' => $request->ip(),
-        ]);
-
-        return ApiResponse::success($order, 'Payment rejected and stock holds released');
+        return ApiResponse::success($result['order'], $result['message']);
     }
 
     /**
@@ -180,34 +265,51 @@ class StaffOrderController extends Controller
             'reason' => 'required|string|max:500',
         ]);
 
-        $order = $this->resolveOrderOrFail($id);
+        $result = DB::transaction(function () use ($request, $id, $validated) {
+            $order = $this->resolveOrderForUpdateOrFail($id);
 
-        $order->status = 'cancelled';
-        $order->cancellation_reason = $validated['reason'];
-        $order->save();
+            if (in_array($order->status, ['completed', 'cancelled'], true)) {
+                return [
+                    'error' => ApiResponse::error(
+                        "Order is already '{$order->status}' and cannot be cancelled.",
+                        409
+                    ),
+                ];
+            }
 
-        $this->stockHoldService->releaseOrderHolds($order);
+            $order->status = 'cancelled';
+            $order->cancellation_reason = $validated['reason'];
+            $order->save();
 
-        AuditLog::create([
-            'user_id' => $request->user()?->id,
-            'action' => 'cancel_order',
-            'entity_type' => 'orders',
-            'entity_id' => (string) $order->id,
-            'details' => ['reason' => $validated['reason']],
-            'ip_address' => $request->ip(),
-        ]);
+            $this->stockHoldService->releaseOrderHolds($order);
 
-        return ApiResponse::success($order, 'Order cancelled and inventory restored');
+            AuditLog::create([
+                'user_id' => $request->user()?->id,
+                'action' => 'cancel_order',
+                'entity_type' => 'orders',
+                'entity_id' => (string) $order->id,
+                'details' => ['reason' => $validated['reason']],
+                'ip_address' => $request->ip(),
+            ]);
+
+            return ['order' => $order];
+        });
+
+        if (isset($result['error'])) {
+            return $result['error'];
+        }
+
+        return ApiResponse::success($result['order'], 'Order cancelled and inventory restored');
     }
 
     /**
-     * Index-friendly order resolution by numeric ID or UUID.
+     * Index-friendly order resolution with row lock by numeric ID or UUID.
      *
      * @param  array<int, string>  $with
      */
-    protected function resolveOrderOrFail(string $id, array $with = []): Order
+    protected function resolveOrderForUpdateOrFail(string $id, array $with = []): Order
     {
-        $query = $with !== [] ? Order::with($with) : Order::query();
+        $query = ($with !== [] ? Order::with($with) : Order::query())->lockForUpdate();
 
         return is_numeric($id)
             ? $query->where('id', (int) $id)->firstOrFail()

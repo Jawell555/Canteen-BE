@@ -13,11 +13,13 @@ use App\Http\Controllers\Api\PaymentSettingController;
 use App\Http\Controllers\Api\ProfileController;
 use App\Http\Controllers\Api\StaffMenuController;
 use App\Http\Controllers\Api\StaffOrderController;
+use App\Models\PaymentRecord;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Storage;
 
 Route::prefix('v1')->group(function () {
-    // Public media serving for uploaded menu, payment QR, and payment proof photos
+    // Public media serving for uploaded menu and payment QR photos only (proofs require auth)
     Route::get('/media/{folder}/{filename}', function (string $folder, string $filename) {
         $safeName = basename($filename);
         $path = Storage::disk('public')->path($folder.'/'.$safeName);
@@ -27,8 +29,35 @@ Route::prefix('v1')->group(function () {
 
         return response()->file($path, [
             'Cache-Control' => 'public, max-age=31536000',
+            'X-Content-Type-Options' => 'nosniff',
         ]);
-    })->where('folder', 'menu|payment|proofs')->where('filename', '[A-Za-z0-9._-]+');
+    })->where('folder', 'menu|payment')->where('filename', '[A-Za-z0-9._-]+');
+
+    // Authenticated serving for uploaded GCash payment proof screenshots
+    Route::get('/media/proofs/{filename}', function (Request $request, string $filename) {
+        $safeName = basename($filename);
+        $user = $request->user();
+
+        if (! in_array($user->role, ['staff', 'admin'], true)) {
+            $ownsProof = PaymentRecord::whereHas('order', fn ($q) => $q->where('user_id', $user->id))
+                ->where('proof_image_url', 'like', '%/proofs/'.$safeName)
+                ->exists();
+
+            if (! $ownsProof) {
+                abort(403, 'Unauthorized to view this payment proof.');
+            }
+        }
+
+        $path = Storage::disk('public')->path('proofs/'.$safeName);
+        if (! is_file($path)) {
+            abort(404);
+        }
+
+        return response()->file($path, [
+            'Cache-Control' => 'private, max-age=3600',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
+    })->middleware('auth:sanctum')->where('filename', '[A-Za-z0-9._-]+');
 
     Route::get('/payment/gcash-qr', [PaymentSettingController::class, 'showGcashQr']);
 
@@ -36,8 +65,10 @@ Route::prefix('v1')->group(function () {
     Route::prefix('auth')->group(function () {
         Route::post('/register/send-otp', [AuthController::class, 'sendRegistrationOtp'])
             ->middleware('throttle:10,1');
-        Route::post('/register', [AuthController::class, 'register']);
-        Route::post('/login', [AuthController::class, 'login']);
+        Route::post('/register', [AuthController::class, 'register'])
+            ->middleware('throttle:10,1');
+        Route::post('/login', [AuthController::class, 'login'])
+            ->middleware('throttle:10,1');
         Route::post('/forgot-password', [AuthController::class, 'forgotPassword'])
             ->middleware('throttle:10,1');
         Route::post('/reset-password', [AuthController::class, 'resetPassword'])
@@ -54,6 +85,8 @@ Route::prefix('v1')->group(function () {
         Route::get('/', [ProfileController::class, 'show']);
         Route::patch('/', [ProfileController::class, 'update']);
         Route::put('/', [ProfileController::class, 'update']);
+        Route::post('/change-password', [ProfileController::class, 'changePassword'])
+            ->middleware('throttle:10,1');
         Route::post('/photo', [ProfileController::class, 'uploadPhoto']);
         Route::delete('/photo', [ProfileController::class, 'deletePhoto']);
     });
@@ -97,11 +130,13 @@ Route::prefix('v1')->group(function () {
 
         Route::get('/reports/sales', [AdminReportController::class, 'sales']);
         Route::get('/audit-logs', [AdminReportController::class, 'auditLogs']);
+        Route::get('/feedback', [FeedbackController::class, 'adminIndex']);
         Route::post('/payment/gcash-qr', [PaymentSettingController::class, 'updateGcashQr']);
     });
 
     // Feedback & Reviews (Phase 6 - T035)
-    Route::post('/feedback', [FeedbackController::class, 'store']);
+    Route::post('/feedback', [FeedbackController::class, 'store'])
+        ->middleware('throttle:10,1');
     Route::get('/feedback/summary', [FeedbackController::class, 'summary']);
 
     // Customer Profile, Favorites & Persistent Cart

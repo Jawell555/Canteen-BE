@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Exceptions\CloudinaryException;
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
 use App\Models\CartItem;
@@ -18,7 +19,6 @@ use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
 class OrderController extends Controller
@@ -49,7 +49,7 @@ class OrderController extends Controller
             'payment_method' => 'required|string|in:gcash,counter_cash',
             'reference_number' => 'nullable|string|max:100',
             'ref_no' => 'nullable|string|max:100',
-            'proof_image' => 'nullable|image|mimes:jpeg,png,jpg,webp,jfif|max:10240', // Max 10MB
+            'proof_image' => 'nullable|image|mimes:jpeg,png,jpg,webp|max:10240', // Max 10MB
             'items' => 'required|array|min:1',
             'items.*.menu_item_id' => 'required_without:items.*.id|integer|exists:menu_items,id',
             'items.*.id' => 'sometimes|integer|exists:menu_items,id',
@@ -62,6 +62,20 @@ class OrderController extends Controller
             return ApiResponse::error('GCash payment proof screenshot is required.', 422, [
                 'proof_image' => ['Please upload your GCash payment proof screenshot.'],
             ]);
+        }
+
+        if ($request->hasFile('proof_image')) {
+            $file = $request->file('proof_image');
+            $imageInfo = @getimagesize($file->getRealPath());
+            $allowedImageTypes = [IMAGETYPE_JPEG, IMAGETYPE_PNG, IMAGETYPE_WEBP];
+
+            if ($imageInfo === false || ! in_array($imageInfo[2], $allowedImageTypes, true)) {
+                return ApiResponse::error(
+                    'Payment proof must be a valid JPEG, PNG, or WebP image.',
+                    422,
+                    ['proof_image' => ['Payment proof must be a valid JPEG, PNG, or WebP image.']]
+                );
+            }
         }
 
         try {
@@ -78,10 +92,15 @@ class OrderController extends Controller
             }
 
             $authenticatedUser = $request->user('sanctum');
+            $guestToken = null;
+            if (! $authenticatedUser) {
+                $incomingGuestToken = trim((string) $request->header('X-Guest-Token', ''));
+                $guestToken = $incomingGuestToken !== '' ? substr($incomingGuestToken, 0, 64) : Str::random(40);
+            }
 
             $this->stockHoldService->releaseExpiredCashHolds(5);
 
-            $orderResult = DB::transaction(function () use ($validated, $refNumber, $proofImageUrl, $request, $authenticatedUser) {
+            $orderResult = DB::transaction(function () use ($validated, $refNumber, $proofImageUrl, $authenticatedUser, $guestToken) {
                 $menuIds = collect($validated['items'])
                     ->map(fn ($i) => (int) ($i['menu_item_id'] ?? $i['id']))
                     ->unique()
@@ -127,7 +146,7 @@ class OrderController extends Controller
                     'user_id' => $authenticatedUser?->id,
                     'customer_name' => $validated['customer_name'],
                     'customer_phone' => $validated['customer_phone'] ?? $authenticatedUser?->phone_number,
-                    'guest_token' => $request->header('X-Guest-Token'),
+                    'guest_token' => $guestToken,
                     'status' => 'pending',
                     'subtotal' => $totalAmount,
                     'total_amount' => $totalAmount,
@@ -169,19 +188,22 @@ class OrderController extends Controller
             $createdOrder->load(['orderItems.menuItem:id,name,image_url', 'paymentRecord']);
 
             return ApiResponse::success([
-                'order' => $createdOrder,
+                'order' => $this->formatTrackingOrder($createdOrder, false),
                 'order_uuid' => $createdOrder->uuid,
+                'guest_token' => $createdOrder->guest_token,
                 'daily_queue_number' => $createdOrder->daily_queue_number,
                 'formatted_queue_number' => $createdOrder->formatted_queue_number,
                 'hold_expires_at' => $expiresAt->toIso8601ZuluString(),
                 'hold_seconds_remaining' => 600,
             ], 'Order placed successfully. Stock reserved for 10 minutes.', 201);
+        } catch (CloudinaryException $e) {
+            return ApiResponse::error($e->getMessage(), $e->statusCode);
         } catch (QueryException $e) {
             report($e);
 
             return ApiResponse::error('Unable to complete checkout right now. Please try again.', 500);
         } catch (Exception $e) {
-            return ApiResponse::error($e->getMessage() ?: 'Checkout failed', 400);
+            return ApiResponse::error($e->getMessage() ?: 'Checkout failed', 409);
         }
     }
 
@@ -197,12 +219,15 @@ class OrderController extends Controller
             return ApiResponse::error('Please provide a Queue Number or Order ID.', 422);
         }
 
+        $authUser = $request->user('sanctum');
+        $guestToken = trim((string) $request->header('X-Guest-Token', ''));
+
         $query = Order::with([
             'orderItems:id,order_id,item_name,quantity,unit_price,custom_notes',
             'paymentRecord:id,order_id,method,status',
             'stockHolds' => fn ($q) => $q->where('status', 'active'),
         ]);
-        $this->applyTrackingAccessScope($query, $request->user('sanctum'));
+        $this->applyTrackingAccessScope($query, $authUser, $guestToken);
 
         $order = null;
 
@@ -214,7 +239,7 @@ class OrderController extends Controller
                     ->orderByDesc('id')
                     ->first();
             }
-        } elseif (ctype_digit($orderIdInput)) {
+        } elseif ($authUser && ctype_digit($orderIdInput)) {
             $order = $query->where('id', (int) $orderIdInput)->first();
         } elseif (Str::isUuid($orderIdInput)) {
             $order = $query->where('uuid', $orderIdInput)->first();
@@ -226,47 +251,32 @@ class OrderController extends Controller
 
         $hold = $order->stockHolds->first();
         $secondsRemaining = $hold ? max(0, (int) floor(now()->diffInSeconds($hold->expires_at, false))) : 0;
+        $isStaffOrAdmin = $authUser && in_array($authUser->role, ['staff', 'admin'], true);
 
         return ApiResponse::success([
-            'order' => [
-                'id' => $order->id,
-                'uuid' => $order->uuid,
-                'daily_queue_number' => $order->daily_queue_number,
-                'formatted_queue_number' => $order->formatted_queue_number,
-                'status' => $order->status,
-                'customer_name' => $order->customer_name,
-                'total_amount' => $order->total_amount,
-                'created_at' => $order->created_at?->toIso8601String(),
-                'payment_record' => $order->paymentRecord ? [
-                    'method' => $order->paymentRecord->method,
-                    'status' => $order->paymentRecord->status,
-                ] : null,
-                'order_items' => $order->orderItems->map(fn ($item) => [
-                    'item_name' => $item->item_name,
-                    'quantity' => $item->quantity,
-                    'unit_price' => $item->unit_price,
-                    'custom_notes' => $item->custom_notes,
-                ])->values(),
-            ],
+            'order' => $this->formatTrackingOrder($order, $isStaffOrAdmin),
             'queue_number' => $order->formatted_queue_number,
             'hold_seconds_remaining' => $secondsRemaining,
         ], 'Order details retrieved');
     }
 
     /**
-     * Show order details by UUID or numeric ID using index-friendly lookup.
+     * Show order details by UUID (or numeric ID for authenticated users only).
      */
     public function show(Request $request, string $id): JsonResponse
     {
+        $authUser = $request->user('sanctum');
+        $guestToken = trim((string) $request->header('X-Guest-Token', ''));
+
         $query = Order::with([
             'orderItems.menuItem:id,name,image_url',
             'paymentRecord',
             'stockHolds' => fn ($q) => $q->where('status', 'active'),
         ]);
-        $this->applyTrackingAccessScope($query, $request->user('sanctum'));
+        $this->applyTrackingAccessScope($query, $authUser, $guestToken);
 
         $order = null;
-        if (ctype_digit($id)) {
+        if ($authUser && ctype_digit($id)) {
             $order = $query->where('id', (int) $id)->first();
         } elseif (Str::isUuid($id)) {
             $order = $query->where('uuid', $id)->first();
@@ -278,21 +288,28 @@ class OrderController extends Controller
 
         $hold = $order->stockHolds->first();
         $secondsRemaining = $hold ? max(0, (int) floor(now()->diffInSeconds($hold->expires_at, false))) : 0;
+        $isStaffOrAdmin = $authUser && in_array($authUser->role, ['staff', 'admin'], true);
 
         return ApiResponse::success([
-            'order' => $order,
+            'order' => $this->formatTrackingOrder($order, $isStaffOrAdmin),
             'queue_number' => $order->formatted_queue_number,
             'hold_seconds_remaining' => $secondsRemaining,
         ], 'Order details retrieved');
     }
 
     /**
-     * Restrict order tracking visibility by requester authentication state.
+     * Restrict order tracking visibility by requester authentication state and guest token (C-01).
      */
-    private function applyTrackingAccessScope($query, ?User $authUser): void
+    private function applyTrackingAccessScope($query, ?User $authUser, string $guestToken): void
     {
         if (! $authUser) {
-            $query->whereNull('user_id');
+            if ($guestToken === '') {
+                $query->whereRaw('1 = 0');
+
+                return;
+            }
+
+            $query->whereNull('user_id')->where('guest_token', $guestToken);
 
             return;
         }
@@ -300,5 +317,50 @@ class OrderController extends Controller
         if (! in_array($authUser->role, ['staff', 'admin'], true)) {
             $query->where('user_id', $authUser->id);
         }
+    }
+
+    /**
+     * Explicit order tracking DTO that omits PII (customer_phone, guest_token, proof_image_url) for non-staff callers.
+     */
+    private function formatTrackingOrder(Order $order, bool $includeSensitiveFields): array
+    {
+        $payload = [
+            'id' => $order->id,
+            'uuid' => $order->uuid,
+            'user_id' => $order->user_id,
+            'daily_queue_number' => $order->daily_queue_number,
+            'formatted_queue_number' => $order->formatted_queue_number,
+            'status' => $order->status,
+            'customer_name' => $order->customer_name,
+            'subtotal' => (float) $order->subtotal,
+            'total_amount' => (float) $order->total_amount,
+            'cancellation_reason' => $order->cancellation_reason,
+            'completed_at' => $order->completed_at?->toIso8601String(),
+            'created_at' => $order->created_at?->toIso8601String(),
+            'payment_record' => $order->paymentRecord ? array_filter([
+                'method' => $order->paymentRecord->method,
+                'status' => $order->paymentRecord->status,
+                'amount' => (float) $order->paymentRecord->amount,
+                'reference_number' => $order->paymentRecord->reference_number,
+                'proof_image_url' => $includeSensitiveFields ? $order->paymentRecord->proof_image_url : null,
+                'cash_received' => $order->paymentRecord->cash_received !== null ? (float) $order->paymentRecord->cash_received : null,
+                'change_amount' => $order->paymentRecord->change_amount !== null ? (float) $order->paymentRecord->change_amount : null,
+            ], fn ($v) => $v !== null) : null,
+            'order_items' => $order->orderItems->map(fn ($item) => [
+                'id' => $item->id,
+                'menu_item_id' => $item->menu_item_id,
+                'item_name' => $item->item_name ?? $item->menuItem?->name,
+                'quantity' => (int) $item->quantity,
+                'unit_price' => (float) $item->unit_price,
+                'subtotal' => (float) $item->subtotal,
+                'custom_notes' => $item->custom_notes,
+            ])->values()->all(),
+        ];
+
+        if ($includeSensitiveFields) {
+            $payload['customer_phone'] = $order->customer_phone;
+        }
+
+        return $payload;
     }
 }

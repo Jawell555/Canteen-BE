@@ -281,10 +281,11 @@ class AuthTest extends TestCase
     {
         Mail::fake();
 
+        // H-04: Returns uniform generic 200 without revealing email existence
         $this->postJson('/api/v1/auth/forgot-password', [
             'email' => 'unknown@example.com',
-        ])->assertStatus(422)
-            ->assertJsonPath('success', false);
+        ])->assertStatus(200)
+            ->assertJsonPath('success', true);
 
         Mail::assertNothingSent();
     }

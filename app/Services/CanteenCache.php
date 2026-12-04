@@ -46,7 +46,8 @@ class CanteenCache
     }
 
     /**
-     * Retrieve cached formatted menu catalog items.
+     * Retrieve cached formatted active menu catalog items (including sold-out items so
+     * Customer 'Sold Out' filter and Staff Rush Switchboard work reliably - H-02).
      *
      * @return Collection<int, array<string, mixed>>
      */
@@ -54,7 +55,7 @@ class CanteenCache
     {
         return self::store()->remember(self::KEY_MENU_ITEMS, 120, function () {
             return MenuItem::with('category:id,name,slug')
-                ->available()
+                ->where('is_active', true)
                 ->orderBy('id')
                 ->get()
                 ->map(function (MenuItem $item) {

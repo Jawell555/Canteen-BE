@@ -43,7 +43,7 @@ class AuthController extends Controller
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'email' => 'required|string|email|max:255|unique:users,email',
-            'password' => 'required|string|min:6|confirmed',
+            'password' => 'required|string|min:8|confirmed',
         ]);
 
         $email = $validated['email'];
@@ -112,7 +112,7 @@ class AuthController extends Controller
             'name' => 'required|string|max:255',
             'email' => 'required|string|email|max:255|unique:users,email',
             'phone_number' => 'nullable|string|max:30',
-            'password' => 'required|string|min:6|confirmed',
+            'password' => 'required|string|min:8|confirmed',
             'otp' => 'required|digits:6',
         ]);
 
@@ -258,19 +258,14 @@ class AuthController extends Controller
         $email = $validated['email'];
         $user = User::where('email', $email)->first();
 
-        if (! $user) {
-            return ApiResponse::error(
-                'We could not find an account with that email address.',
-                422,
-                ['email' => ['No account is registered with this email address.']]
-            );
-        }
+        $genericMessage = 'If an active account exists with that email address, a password reset link has been sent.';
 
-        if (! $user->is_active) {
-            return ApiResponse::error(
-                'Your account has been deactivated. Please contact support.',
-                403
-            );
+        if (! $user || ! $user->is_active) {
+            return ApiResponse::success([
+                'email' => $email,
+                'expires_in_seconds' => self::RESET_EXPIRY_MINUTES * 60,
+                'resend_cooldown_seconds' => self::RESET_RESEND_COOLDOWN_SECONDS,
+            ], $genericMessage);
         }
 
         $existing = DB::table('password_reset_tokens')->where('email', $email)->first();
@@ -336,7 +331,7 @@ class AuthController extends Controller
         $validated = $request->validate([
             'token' => 'required|string',
             'email' => 'required|string|email|max:255',
-            'password' => 'required|string|min:6|confirmed',
+            'password' => 'required|string|min:8|confirmed',
         ]);
 
         $email = $validated['email'];

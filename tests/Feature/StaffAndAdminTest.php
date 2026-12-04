@@ -443,7 +443,7 @@ class StaffAndAdminTest extends TestCase
             ->assertStatus(200)
             ->assertJsonCount(1, 'data.items');
 
-        // Sold out items are hidden from customer catalog and Today's Menu
+        // H-02: Sold-out items remain visible in catalog with is_sold_out=true so filters & Staff Switchboard work
         $this->actingAs($this->staffUser)
             ->patchJson("/api/v1/staff/menu/{$this->menuItem->id}/toggle-sold-out", [
                 'is_sold_out' => true,
@@ -452,9 +452,10 @@ class StaffAndAdminTest extends TestCase
 
         $this->getJson('/api/v1/menu/items')
             ->assertStatus(200)
-            ->assertJsonCount(0, 'data.items');
+            ->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.is_sold_out', true);
 
-        // Marking available restores item to customer catalog
+        // Marking available restores item to available state in customer catalog
         $this->actingAs($this->staffUser)
             ->patchJson("/api/v1/staff/menu/{$this->menuItem->id}/toggle-sold-out", [
                 'is_sold_out' => false,
@@ -463,7 +464,8 @@ class StaffAndAdminTest extends TestCase
 
         $this->getJson('/api/v1/menu/items')
             ->assertStatus(200)
-            ->assertJsonCount(1, 'data.items');
+            ->assertJsonCount(1, 'data.items')
+            ->assertJsonPath('data.items.0.is_sold_out', false);
 
         // Admin creates item with Cloudinary photo upload and quantity field
         $pngBinary = base64_decode(
