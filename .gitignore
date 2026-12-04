@@ -11,7 +11,7 @@ yarn-error.log*
 .env
 .env.backup
 .env.production
-.env.*.local
+.env.local
 .env.staging
 env.staging
 .env.testing
