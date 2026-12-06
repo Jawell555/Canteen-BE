@@ -259,6 +259,115 @@ class StaffAndAdminTest extends TestCase
         $this->assertEquals($initialStock + 2, $this->menuItem->fresh()->current_stock);
     }
 
+    public function test_staff_cancel_preparing_order_restores_committed_stock(): void
+    {
+        $initialStock = $this->menuItem->current_stock;
+
+        $order = Order::create([
+            'daily_queue_number' => 5,
+            'order_date' => now()->toDateString(),
+            'customer_name' => 'Elena Gomez',
+            'customer_phone' => '09123456789',
+            'status' => 'preparing',
+            'subtotal' => 170.00,
+            'total_amount' => 170.00,
+        ]);
+
+        StockHold::create([
+            'order_id' => $order->id,
+            'menu_item_id' => $this->menuItem->id,
+            'quantity' => 2,
+            'status' => 'committed',
+            'expires_at' => now()->addMinutes(10),
+        ]);
+
+        $this->actingAs($this->staffUser)
+            ->postJson("/api/v1/staff/orders/{$order->uuid}/cancel", [
+                'reason' => 'Kitchen ran out of ingredients',
+            ])
+            ->assertStatus(200);
+
+        $this->assertEquals('cancelled', $order->fresh()->status);
+        $this->assertEquals($initialStock + 2, $this->menuItem->fresh()->current_stock);
+        $this->assertDatabaseHas('stock_holds', [
+            'order_id' => $order->id,
+            'status' => 'released',
+        ]);
+    }
+
+    public function test_staff_can_edit_order_items_and_adjust_stock(): void
+    {
+        $secondItem = MenuItem::create([
+            'category_id' => $this->category->id,
+            'name' => 'Iced Calamansi Juice',
+            'description' => 'Fresh calamansi juice',
+            'price' => 30.00,
+            'daily_stock_limit' => 20,
+            'current_stock' => 10,
+            'is_sold_out' => false,
+        ]);
+
+        $order = Order::create([
+            'daily_queue_number' => 6,
+            'order_date' => now()->toDateString(),
+            'customer_name' => 'Carlo Mendoza',
+            'customer_phone' => '09123456789',
+            'status' => 'pending',
+            'subtotal' => 170.00,
+            'total_amount' => 170.00,
+        ]);
+
+        OrderItem::create([
+            'order_id' => $order->id,
+            'menu_item_id' => $this->menuItem->id,
+            'item_name' => $this->menuItem->name,
+            'quantity' => 2,
+            'unit_price' => 85.00,
+            'subtotal' => 170.00,
+        ]);
+
+        PaymentRecord::create([
+            'order_id' => $order->id,
+            'method' => 'counter_cash',
+            'amount' => 170.00,
+            'status' => 'unverified',
+        ]);
+
+        StockHold::create([
+            'order_id' => $order->id,
+            'menu_item_id' => $this->menuItem->id,
+            'quantity' => 2,
+            'status' => 'active',
+            'expires_at' => now()->addMinutes(10),
+        ]);
+
+        $initialAdoboStock = $this->menuItem->current_stock;
+
+        $response = $this->actingAs($this->staffUser)
+            ->patchJson("/api/v1/staff/orders/{$order->uuid}/items", [
+                'items' => [
+                    [
+                        'menu_item_id' => $this->menuItem->id,
+                        'quantity' => 1,
+                        'custom_notes' => 'Less rice',
+                    ],
+                    [
+                        'menu_item_id' => $secondItem->id,
+                        'quantity' => 2,
+                        'custom_notes' => '',
+                    ],
+                ],
+                'reason' => 'Customer swapped 1 adobo for 2 juices',
+            ]);
+
+        $response->assertStatus(200)
+            ->assertJsonPath('data.order.total_amount', 145);
+
+        $this->assertEquals(145.00, (float) $order->fresh()->total_amount);
+        $this->assertEquals($initialAdoboStock + 1, $this->menuItem->fresh()->current_stock);
+        $this->assertEquals(8, $secondItem->fresh()->current_stock);
+    }
+
     public function test_staff_can_toggle_menu_sold_out(): void
     {
         $this->assertFalse((bool) $this->menuItem->is_sold_out);
