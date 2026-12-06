@@ -40,6 +40,11 @@ class PaymentRecord extends Model
         return $this->belongsTo(Order::class);
     }
 
+    public function verifiedBy()
+    {
+        return $this->belongsTo(User::class, 'verified_by_user_id');
+    }
+
     public function isVerified(): bool
     {
         return $this->status === 'verified';

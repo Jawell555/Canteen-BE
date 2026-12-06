@@ -111,10 +111,15 @@ class FeedbackController extends Controller
     {
         $stats = CanteenCache::getFeedbackStats();
         $perPage = min(50, max(1, $request->integer('per_page', 10)));
+        $rating = $request->query('rating');
 
-        $paginator = Feedback::with(['user:id,name'])
-            ->latest('id')
-            ->paginate($perPage);
+        $query = Feedback::with(['user:id,name'])->latest('id');
+
+        if ($rating !== null && $rating !== '' && ctype_digit((string) $rating)) {
+            $query->where('rating', (int) $rating);
+        }
+
+        $paginator = $query->paginate($perPage);
 
         $formattedComments = $paginator->getCollection()->map(function ($item) {
             return [
@@ -150,10 +155,32 @@ class FeedbackController extends Controller
     {
         $stats = CanteenCache::getFeedbackStats();
         $perPage = min(50, max(1, $request->integer('per_page', 15)));
+        $rating = $request->query('rating');
+        $search = trim((string) $request->query('search', ''));
 
-        $paginator = Feedback::with(['user:id,name', 'order:id,uuid,daily_queue_number'])
-            ->latest('id')
-            ->paginate($perPage);
+        $query = Feedback::with(['user:id,name', 'order:id,uuid,daily_queue_number'])
+            ->latest('id');
+
+        if ($rating !== null && $rating !== '' && ctype_digit((string) $rating)) {
+            $query->where('rating', (int) $rating);
+        }
+
+        if ($search !== '') {
+            $digits = ltrim($search, '#');
+            $needle = '%'.mb_strtolower($search).'%';
+            $query->where(function ($q) use ($needle, $digits) {
+                $q->whereRaw("LOWER(COALESCE(comments, '')) like ?", [$needle])
+                    ->orWhereHas('user', fn ($uq) => $uq->whereRaw('LOWER(name) like ?', [$needle]))
+                    ->orWhereHas('order', function ($oq) use ($needle, $digits) {
+                        $oq->whereRaw('LOWER(CAST(uuid AS TEXT)) like ?', [$needle]);
+                        if (ctype_digit($digits)) {
+                            $oq->orWhere('daily_queue_number', (int) $digits);
+                        }
+                    });
+            });
+        }
+
+        $paginator = $query->paginate($perPage);
 
         $formattedComments = $paginator->getCollection()->map(function ($item) {
             return [
