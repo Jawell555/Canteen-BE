@@ -108,6 +108,7 @@ Route::prefix('v1')->group(function () {
     Route::prefix('staff')->middleware(['auth:sanctum', 'role:staff,admin'])->group(function () {
         Route::get('/orders', [StaffOrderController::class, 'index']);
         Route::patch('/orders/{id}/status', [StaffOrderController::class, 'updateStatus']);
+        Route::patch('/orders/{id}/items', [StaffOrderController::class, 'updateItems']);
         Route::post('/orders/{id}/verify-payment', [StaffOrderController::class, 'verifyPayment']);
         Route::post('/orders/{id}/cancel', [StaffOrderController::class, 'cancel']);
         Route::patch('/menu/{id}/toggle-sold-out', [StaffMenuController::class, 'toggleSoldOut']);

@@ -224,7 +224,8 @@ class OrderController extends Controller
 
         $query = Order::with([
             'orderItems:id,order_id,item_name,quantity,unit_price,custom_notes',
-            'paymentRecord:id,order_id,method,status',
+            'paymentRecord:id,order_id,method,status,reference_number,cash_received,change_amount',
+            'feedback:id,order_id',
             'stockHolds' => fn ($q) => $q->where('status', 'active'),
         ]);
         $this->applyTrackingAccessScope($query, $authUser, $guestToken);
@@ -271,6 +272,7 @@ class OrderController extends Controller
         $query = Order::with([
             'orderItems.menuItem:id,name,image_url',
             'paymentRecord',
+            'feedback:id,order_id',
             'stockHolds' => fn ($q) => $q->where('status', 'active'),
         ]);
         $this->applyTrackingAccessScope($query, $authUser, $guestToken);
@@ -335,6 +337,7 @@ class OrderController extends Controller
             'subtotal' => (float) $order->subtotal,
             'total_amount' => (float) $order->total_amount,
             'cancellation_reason' => $order->cancellation_reason,
+            'has_feedback' => $order->relationLoaded('feedback') ? $order->feedback !== null : false,
             'completed_at' => $order->completed_at?->toIso8601String(),
             'created_at' => $order->created_at?->toIso8601String(),
             'payment_record' => $order->paymentRecord ? array_filter([
