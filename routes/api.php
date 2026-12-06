@@ -1,5 +1,7 @@
 <?php
 
+use App\Http\Controllers\Api\AdminAnnouncementController;
+use App\Http\Controllers\Api\AdminCategoryController;
 use App\Http\Controllers\Api\AdminMenuController;
 use App\Http\Controllers\Api\AdminReportController;
 use App\Http\Controllers\Api\AdminStaffController;
@@ -8,11 +10,13 @@ use App\Http\Controllers\Api\CartController;
 use App\Http\Controllers\Api\CustomerProfileController;
 use App\Http\Controllers\Api\FeedbackController;
 use App\Http\Controllers\Api\MenuController;
+use App\Http\Controllers\Api\NotificationController;
 use App\Http\Controllers\Api\OrderController;
 use App\Http\Controllers\Api\PaymentSettingController;
 use App\Http\Controllers\Api\ProfileController;
 use App\Http\Controllers\Api\StaffMenuController;
 use App\Http\Controllers\Api\StaffOrderController;
+use App\Http\Controllers\Api\SupportTicketController;
 use App\Models\PaymentRecord;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
@@ -85,10 +89,22 @@ Route::prefix('v1')->group(function () {
         Route::get('/', [ProfileController::class, 'show']);
         Route::patch('/', [ProfileController::class, 'update']);
         Route::put('/', [ProfileController::class, 'update']);
+        Route::patch('/preferences', [ProfileController::class, 'updatePreferences']);
+        Route::put('/preferences', [ProfileController::class, 'updatePreferences']);
         Route::post('/change-password', [ProfileController::class, 'changePassword'])
             ->middleware('throttle:10,1');
         Route::post('/photo', [ProfileController::class, 'uploadPhoto']);
         Route::delete('/photo', [ProfileController::class, 'deletePhoto']);
+    });
+
+    // In-App Notifications & Help/Support Tickets (All Authenticated Roles)
+    Route::middleware('auth:sanctum')->group(function () {
+        Route::get('/notifications', [NotificationController::class, 'index']);
+        Route::post('/notifications/read', [NotificationController::class, 'markRead']);
+
+        Route::get('/support/tickets', [SupportTicketController::class, 'myTickets']);
+        Route::post('/support/tickets', [SupportTicketController::class, 'store'])
+            ->middleware('throttle:10,1');
     });
 
     // Menu Catalog Routes
@@ -127,12 +143,31 @@ Route::prefix('v1')->group(function () {
 
         Route::get('/staff', [AdminStaffController::class, 'index']);
         Route::post('/staff', [AdminStaffController::class, 'store']);
+        Route::put('/staff/{id}', [AdminStaffController::class, 'update']);
+        Route::patch('/staff/{id}', [AdminStaffController::class, 'update']);
         Route::patch('/staff/{id}/toggle-active', [AdminStaffController::class, 'toggleActive']);
 
+        Route::get('/categories', [AdminCategoryController::class, 'index']);
+        Route::post('/categories', [AdminCategoryController::class, 'store']);
+        Route::put('/categories/{id}', [AdminCategoryController::class, 'update']);
+        Route::patch('/categories/{id}', [AdminCategoryController::class, 'update']);
+        Route::delete('/categories/{id}', [AdminCategoryController::class, 'destroy']);
+
         Route::get('/reports/sales', [AdminReportController::class, 'sales']);
+        Route::get('/transactions', [AdminReportController::class, 'transactions']);
         Route::get('/audit-logs', [AdminReportController::class, 'auditLogs']);
         Route::get('/feedback', [FeedbackController::class, 'adminIndex']);
         Route::post('/payment/gcash-qr', [PaymentSettingController::class, 'updateGcashQr']);
+
+        Route::get('/announcements', [AdminAnnouncementController::class, 'index']);
+        Route::post('/announcements', [AdminAnnouncementController::class, 'store']);
+        Route::put('/announcements/{id}', [AdminAnnouncementController::class, 'update']);
+        Route::patch('/announcements/{id}', [AdminAnnouncementController::class, 'update']);
+        Route::delete('/announcements/{id}', [AdminAnnouncementController::class, 'destroy']);
+
+        Route::get('/support/tickets', [SupportTicketController::class, 'adminIndex']);
+        Route::patch('/support/tickets/{id}', [SupportTicketController::class, 'update']);
+        Route::put('/support/tickets/{id}', [SupportTicketController::class, 'update']);
     });
 
     // Feedback & Reviews (Phase 6 - T035)

@@ -78,18 +78,19 @@ class StaffOrderController extends Controller
 
         $targetStatus = $validated['status'];
 
-        $result = DB::transaction(function () use ($id, $targetStatus) {
+        $result = DB::transaction(function () use ($request, $id, $targetStatus) {
             $order = $this->resolveOrderForUpdateOrFail($id);
 
             if ($order->status === $targetStatus) {
                 return ['order' => $order];
             }
 
-            $allowed = self::ALLOWED_TRANSITIONS[$order->status] ?? [];
+            $previousStatus = $order->status;
+            $allowed = self::ALLOWED_TRANSITIONS[$previousStatus] ?? [];
             if (! in_array($targetStatus, $allowed, true)) {
                 return [
                     'error' => ApiResponse::error(
-                        "Cannot transition order from '{$order->status}' to '{$targetStatus}'.",
+                        "Cannot transition order from '{$previousStatus}' to '{$targetStatus}'.",
                         409
                     ),
                 ];
@@ -100,6 +101,19 @@ class StaffOrderController extends Controller
                 $order->completed_at = $order->completed_at ?? now();
             }
             $order->save();
+
+            AuditLog::create([
+                'user_id' => $request->user()?->id,
+                'action' => 'update_order_status',
+                'entity_type' => 'orders',
+                'entity_id' => (string) $order->id,
+                'details' => [
+                    'queue_number' => $order->formatted_queue_number,
+                    'from' => $previousStatus,
+                    'to' => $targetStatus,
+                ],
+                'ip_address' => $request->ip(),
+            ]);
 
             return ['order' => $order];
         });
@@ -165,6 +179,21 @@ class StaffOrderController extends Controller
                 $order->save();
 
                 $this->stockHoldService->commitHolds($order);
+
+                AuditLog::create([
+                    'user_id' => $request->user()?->id,
+                    'action' => 'verify_payment',
+                    'entity_type' => 'orders',
+                    'entity_id' => (string) $order->id,
+                    'details' => [
+                        'queue_number' => $order->formatted_queue_number,
+                        'method' => $order->paymentRecord?->method ?? 'counter_cash',
+                        'amount' => $orderTotal,
+                        'cash_received' => $cashReceived,
+                        'change_amount' => $changeAmount,
+                    ],
+                    'ip_address' => $request->ip(),
+                ]);
 
                 return [
                     'order' => $order->fresh(['paymentRecord']),

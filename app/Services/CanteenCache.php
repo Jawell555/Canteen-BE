@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\Announcement;
 use App\Models\Category;
 use App\Models\Feedback;
 use App\Models\MenuItem;
@@ -16,6 +17,8 @@ class CanteenCache
     public const KEY_MENU_ITEMS = 'canteena:menu:items:v1';
 
     public const KEY_FEEDBACK_STATS = 'canteena:feedback:stats:v1';
+
+    public const KEY_ANNOUNCEMENTS = 'canteena:announcements:active:v1';
 
     /**
      * Use local fast cache store ('file' in prod/local, 'array' in tests)
@@ -116,6 +119,26 @@ class CanteenCache
                 'rating_breakdown' => $breakdown,
             ];
         });
+    }
+
+    /**
+     * Retrieve cached active announcements & promotions (zero WAN DB hit during polling).
+     *
+     * @return Collection<int, Announcement>
+     */
+    public static function getActiveAnnouncements()
+    {
+        return self::store()->remember(self::KEY_ANNOUNCEMENTS, 300, function () {
+            return Announcement::where('is_active', true)
+                ->latest('created_at')
+                ->limit(15)
+                ->get(['id', 'title', 'message', 'type', 'is_active', 'created_at', 'updated_at']);
+        });
+    }
+
+    public static function forgetAnnouncements(): void
+    {
+        self::store()->forget(self::KEY_ANNOUNCEMENTS);
     }
 
     public static function forgetMenu(): void
