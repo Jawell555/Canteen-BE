@@ -27,14 +27,18 @@ RUN mkdir -p storage/framework/cache storage/framework/sessions storage/framewor
     && apk add --no-cache libcap \
     && setcap -r /usr/local/bin/frankenphp
 
-# Production OPcache tuning to avoid per-request stat syscalls
+# Production OPcache and upload size tuning
 RUN { \
         echo "opcache.enable=1"; \
         echo "opcache.validate_timestamps=0"; \
         echo "opcache.memory_consumption=128"; \
         echo "opcache.interned_strings_buffer=16"; \
         echo "opcache.max_accelerated_files=10000"; \
-    } > /usr/local/etc/php/conf.d/opcache-prod.ini
+    } > /usr/local/etc/php/conf.d/opcache-prod.ini \
+    && { \
+        echo "upload_max_filesize=12M"; \
+        echo "post_max_size=16M"; \
+    } > /usr/local/etc/php/conf.d/uploads.ini
 
 # Default environment settings
 ENV APP_ENV=production

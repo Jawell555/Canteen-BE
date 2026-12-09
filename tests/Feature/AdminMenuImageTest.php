@@ -397,4 +397,41 @@ class AdminMenuImageTest extends TestCase
         ])->assertStatus(500)
             ->assertJsonPath('success', false);
     }
+
+    public function test_clear_local_media_urls_migration_removes_localhost_media_and_preserves_cloudinary(): void
+    {
+        $localItem = MenuItem::create([
+            'category_id' => $this->category->id,
+            'name' => 'Local Media Item',
+            'price' => 65,
+            'daily_stock_limit' => 20,
+            'current_stock' => 20,
+            'is_active' => true,
+            'image_url' => 'http://localhost:8000/api/v1/media/menu/76VeduOZJbKi5.png',
+        ]);
+
+        $cloudinaryUrl = 'https://res.cloudinary.com/demo/image/upload/v1/canteena/menu-items/adobo.png';
+        $cloudItem = MenuItem::create([
+            'category_id' => $this->category->id,
+            'name' => 'Cloud Media Item',
+            'price' => 85,
+            'daily_stock_limit' => 20,
+            'current_stock' => 20,
+            'is_active' => true,
+            'image_url' => $cloudinaryUrl,
+        ]);
+
+        $migration = require database_path('migrations/2026_12_09_000001_clear_local_media_urls.php');
+        $migration->up();
+
+        $this->assertDatabaseHas('menu_items', [
+            'id' => $localItem->id,
+            'image_url' => null,
+        ]);
+
+        $this->assertDatabaseHas('menu_items', [
+            'id' => $cloudItem->id,
+            'image_url' => $cloudinaryUrl,
+        ]);
+    }
 }
