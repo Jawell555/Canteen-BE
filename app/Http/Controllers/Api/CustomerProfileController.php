@@ -19,15 +19,34 @@ class CustomerProfileController extends Controller
     {
         $user = $request->user();
         $perPage = min(50, max(1, $request->integer('per_page', 10)));
+        $status = trim((string) $request->query('status', ''));
+        $search = trim((string) $request->query('search', ''));
 
-        $paginator = Order::with([
+        $query = Order::with([
             'orderItems.menuItem:id,name,image_url,current_stock,is_sold_out',
             'paymentRecord:id,order_id,method,status,amount,reference_number',
             'feedback:id,order_id',
         ])
             ->where('user_id', $user->id)
-            ->latest()
-            ->paginate($perPage);
+            ->latest();
+
+        if ($status !== '') {
+            $query->where('status', $status);
+        }
+
+        if ($search !== '') {
+            $digits = ltrim($search, '#');
+            $needle = '%'.mb_strtolower($search).'%';
+            $query->where(function ($q) use ($needle, $digits) {
+                $q->whereRaw('LOWER(CAST(uuid AS TEXT)) like ?', [$needle])
+                    ->orWhereHas('orderItems', fn ($iq) => $iq->whereRaw("LOWER(COALESCE(item_name, '')) like ?", [$needle]));
+                if (ctype_digit($digits)) {
+                    $q->orWhere('daily_queue_number', (int) $digits);
+                }
+            });
+        }
+
+        $paginator = $query->paginate($perPage);
 
         $orders = $paginator->getCollection()->map(function ($order) use ($user) {
             $paymentMethod = 'Cash';

@@ -98,11 +98,13 @@ class StockHoldService
     /**
      * Release holds and return inventory for a given order atomically.
      */
-    public function releaseOrderHolds(Order $order): void
+    public function releaseOrderHolds(Order $order, bool $includeCommitted = false): void
     {
-        DB::transaction(function () use ($order) {
+        $statuses = $includeCommitted ? ['active', 'committed'] : ['active'];
+
+        DB::transaction(function () use ($order, $statuses) {
             $holds = StockHold::where('order_id', $order->id)
-                ->where('status', 'active')
+                ->whereIn('status', $statuses)
                 ->lockForUpdate()
                 ->get();
 

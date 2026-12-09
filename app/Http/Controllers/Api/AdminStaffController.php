@@ -9,6 +9,7 @@ use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Validation\Rule;
 
 class AdminStaffController extends Controller
 {
@@ -66,6 +67,62 @@ class AdminStaffController extends Controller
             'is_active' => (bool) $user->is_active,
             'created_at' => $user->created_at?->toIso8601String(),
         ], 'Staff account created successfully', 201);
+    }
+
+    /**
+     * Update a staff account's info and/or reset their password.
+     */
+    public function update(Request $request, int $id): JsonResponse
+    {
+        $user = User::where('role', 'staff')->findOrFail($id);
+
+        $validated = $request->validate([
+            'name' => 'required|string|max:255',
+            'email' => ['required', 'email', 'max:255', Rule::unique('users', 'email')->ignore($user->id)],
+            'phone_number' => 'nullable|string|max:30',
+            'password' => 'nullable|string|min:8',
+        ]);
+
+        $user->name = trim($validated['name']);
+        $user->email = strtolower(trim($validated['email']));
+        $phone = trim((string) ($validated['phone_number'] ?? ''));
+        $user->phone_number = $phone !== '' ? $phone : null;
+
+        $passwordReset = false;
+        if (! empty($validated['password'])) {
+            $user->password = Hash::make($validated['password']);
+            $passwordReset = true;
+        }
+
+        $user->save();
+
+        if ($passwordReset) {
+            $user->tokens()->delete();
+        }
+
+        AuditLog::create([
+            'user_id' => $request->user()?->id,
+            'action' => $passwordReset ? 'reset_staff_password' : 'update_staff_account',
+            'entity_type' => 'users',
+            'entity_id' => (string) $user->id,
+            'details' => [
+                'name' => $user->name,
+                'email' => $user->email,
+                'password_reset' => $passwordReset,
+            ],
+            'ip_address' => $request->ip(),
+        ]);
+
+        return ApiResponse::success([
+            'id' => $user->id,
+            'uuid' => $user->uuid,
+            'name' => $user->name,
+            'email' => $user->email,
+            'phone_number' => $user->phone_number,
+            'role' => $user->role,
+            'is_active' => (bool) $user->is_active,
+            'created_at' => $user->created_at?->toIso8601String(),
+        ], $passwordReset ? 'Staff account & password updated successfully' : 'Staff account updated successfully');
     }
 
     /**

@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Exceptions\CloudinaryException;
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Models\AuditLog;
 use App\Models\CartItem;
 use App\Models\MenuItem;
 use App\Models\Order;
@@ -100,7 +101,9 @@ class OrderController extends Controller
 
             $this->stockHoldService->releaseExpiredCashHolds(5);
 
-            $orderResult = DB::transaction(function () use ($validated, $refNumber, $proofImageUrl, $authenticatedUser, $guestToken) {
+            $ipAddress = $request->ip();
+
+            $orderResult = DB::transaction(function () use ($validated, $refNumber, $proofImageUrl, $authenticatedUser, $guestToken, $ipAddress) {
                 $menuIds = collect($validated['items'])
                     ->map(fn ($i) => (int) ($i['menu_item_id'] ?? $i['id']))
                     ->unique()
@@ -181,6 +184,20 @@ class OrderController extends Controller
                     CartItem::where('user_id', $authenticatedUser->id)->delete();
                 }
 
+                AuditLog::create([
+                    'user_id' => $authenticatedUser?->id,
+                    'action' => 'place_order',
+                    'entity_type' => 'orders',
+                    'entity_id' => (string) $order->id,
+                    'details' => [
+                        'queue_number' => $order->formatted_queue_number,
+                        'customer_name' => $order->customer_name,
+                        'total_amount' => $totalAmount,
+                        'payment_method' => $validated['payment_method'],
+                    ],
+                    'ip_address' => $ipAddress,
+                ]);
+
                 return [$order, $expiresAt];
             });
 
@@ -224,7 +241,8 @@ class OrderController extends Controller
 
         $query = Order::with([
             'orderItems:id,order_id,item_name,quantity,unit_price,custom_notes',
-            'paymentRecord:id,order_id,method,status',
+            'paymentRecord:id,order_id,method,status,reference_number,cash_received,change_amount',
+            'feedback:id,order_id',
             'stockHolds' => fn ($q) => $q->where('status', 'active'),
         ]);
         $this->applyTrackingAccessScope($query, $authUser, $guestToken);
@@ -271,6 +289,7 @@ class OrderController extends Controller
         $query = Order::with([
             'orderItems.menuItem:id,name,image_url',
             'paymentRecord',
+            'feedback:id,order_id',
             'stockHolds' => fn ($q) => $q->where('status', 'active'),
         ]);
         $this->applyTrackingAccessScope($query, $authUser, $guestToken);
@@ -335,6 +354,7 @@ class OrderController extends Controller
             'subtotal' => (float) $order->subtotal,
             'total_amount' => (float) $order->total_amount,
             'cancellation_reason' => $order->cancellation_reason,
+            'has_feedback' => $order->relationLoaded('feedback') ? $order->feedback !== null : false,
             'completed_at' => $order->completed_at?->toIso8601String(),
             'created_at' => $order->created_at?->toIso8601String(),
             'payment_record' => $order->paymentRecord ? array_filter([

@@ -21,9 +21,34 @@ class AdminReportController extends Controller
     {
         $period = strtolower((string) $request->query('period', 'daily'));
         $startDate = null;
+        $endDate = null;
         $exactDate = null;
 
-        if (in_array($period, ['day', 'daily', 'today'], true)) {
+        if ($period === 'custom' && ($request->filled('start_date') || $request->filled('end_date'))) {
+            $request->validate([
+                'start_date' => 'nullable|date',
+                'end_date' => 'nullable|date',
+            ]);
+
+            $startDate = $request->filled('start_date')
+                ? Carbon::parse((string) $request->query('start_date'))->toDateString()
+                : null;
+            $endDate = $request->filled('end_date')
+                ? Carbon::parse((string) $request->query('end_date'))->toDateString()
+                : null;
+
+            if ($startDate !== null && $endDate !== null && $startDate > $endDate) {
+                [$startDate, $endDate] = [$endDate, $startDate];
+            }
+
+            if ($startDate !== null && $endDate !== null) {
+                $periodLabel = Carbon::parse($startDate)->format('M d, Y').' – '.Carbon::parse($endDate)->format('M d, Y');
+            } elseif ($startDate !== null) {
+                $periodLabel = 'From '.Carbon::parse($startDate)->format('M d, Y');
+            } else {
+                $periodLabel = 'Up to '.Carbon::parse($endDate)->format('M d, Y');
+            }
+        } elseif (in_array($period, ['day', 'daily', 'today'], true)) {
             $exactDate = Carbon::today()->toDateString();
             $periodLabel = Carbon::today()->format('M d, Y');
         } elseif (in_array($period, ['week', 'weekly'], true)) {
@@ -36,11 +61,16 @@ class AdminReportController extends Controller
             $periodLabel = 'All Time';
         }
 
-        $applyDateFilter = function ($query, string $column = 'order_date') use ($exactDate, $startDate) {
+        $applyDateFilter = function ($query, string $column = 'order_date') use ($exactDate, $startDate, $endDate) {
             if ($exactDate !== null) {
                 $query->whereDate($column, $exactDate);
-            } elseif ($startDate !== null) {
-                $query->where($column, '>=', $startDate);
+            } else {
+                if ($startDate !== null) {
+                    $query->whereDate($column, '>=', $startDate);
+                }
+                if ($endDate !== null) {
+                    $query->whereDate($column, '<=', $endDate);
+                }
             }
         };
 
@@ -90,18 +120,17 @@ class AdminReportController extends Controller
             ],
         ];
 
-        // 3. Top 5 selling items aggregated in SQL
-        $topSellingQuery = OrderItem::query()
+        // 3. Full item sales breakdown aggregated in SQL + top 5 slice
+        $itemBreakdownQuery = OrderItem::query()
             ->join('orders', 'orders.id', '=', 'order_items.order_id')
             ->leftJoin('menu_items', 'menu_items.id', '=', 'order_items.menu_item_id')
             ->where('orders.status', 'completed')
             ->selectRaw('order_items.menu_item_id, MAX(COALESCE(order_items.item_name, menu_items.name, \'Item\')) as name, SUM(order_items.quantity) as quantity_sold, SUM(order_items.subtotal) as total_sales')
             ->groupBy('order_items.menu_item_id')
-            ->orderByDesc('quantity_sold')
-            ->limit(5);
-        $applyDateFilter($topSellingQuery, 'orders.order_date');
+            ->orderByDesc('quantity_sold');
+        $applyDateFilter($itemBreakdownQuery, 'orders.order_date');
 
-        $topSelling = $topSellingQuery->get()->map(fn ($row) => [
+        $allSellingItems = $itemBreakdownQuery->get()->map(fn ($row) => [
             'menu_item_id' => $row->menu_item_id,
             'name' => $row->name,
             'quantity_sold' => (int) $row->quantity_sold,
@@ -111,6 +140,8 @@ class AdminReportController extends Controller
         return ApiResponse::success([
             'date' => $periodLabel,
             'period' => $period,
+            'start_date' => $exactDate ?? $startDate,
+            'end_date' => $exactDate ?? $endDate,
             'metrics' => [
                 'total_revenue' => $totalRevenue,
                 'total_orders_completed' => $completedCount,
@@ -118,16 +149,148 @@ class AdminReportController extends Controller
                 'average_order_value' => $aov,
             ],
             'payment_split' => $paymentSplit,
-            'top_selling_items' => $topSelling,
+            'top_selling_items' => $allSellingItems->take(5)->values(),
+            'all_selling_items' => $allSellingItems,
         ], 'Sales analytics report retrieved successfully');
     }
 
     /**
-     * Chronological audit log of operations and cancellations.
+     * Searchable, filterable, paginated Orders & Payments transaction log (User <-> Staff).
+     */
+    public function transactions(Request $request): JsonResponse
+    {
+        $perPage = min(50, max(1, $request->integer('per_page', 15)));
+        $search = trim((string) $request->query('search', ''));
+        $status = trim((string) $request->query('status', ''));
+        $paymentMethod = trim((string) $request->query('payment_method', ''));
+        $startDate = trim((string) $request->query('start_date', ''));
+        $endDate = trim((string) $request->query('end_date', ''));
+
+        $query = Order::with([
+            'user:id,name,role',
+            'orderItems:id,order_id,item_name,quantity,unit_price,subtotal',
+            'paymentRecord:id,order_id,method,status,amount,cash_received,change_amount,reference_number,verified_by_user_id,verified_at,rejection_reason',
+            'paymentRecord.verifiedBy:id,name,role',
+        ])->latest('id');
+
+        if ($status !== '') {
+            $query->where('status', $status);
+        }
+
+        if ($paymentMethod !== '') {
+            $query->whereHas('paymentRecord', fn ($q) => $q->where('method', $paymentMethod));
+        }
+
+        if ($startDate !== '') {
+            $query->whereDate('order_date', '>=', $startDate);
+        }
+
+        if ($endDate !== '') {
+            $query->whereDate('order_date', '<=', $endDate);
+        }
+
+        if ($search !== '') {
+            $digits = ltrim($search, '#');
+            $needle = '%'.mb_strtolower($search).'%';
+            $query->where(function ($q) use ($needle, $digits) {
+                $q->whereRaw('LOWER(customer_name) like ?', [$needle])
+                    ->orWhereRaw('LOWER(CAST(uuid AS TEXT)) like ?', [$needle])
+                    ->orWhereHas('paymentRecord', fn ($pq) => $pq->whereRaw("LOWER(COALESCE(reference_number, '')) like ?", [$needle]));
+                if (ctype_digit($digits)) {
+                    $q->orWhere('daily_queue_number', (int) $digits);
+                }
+            });
+        }
+
+        $paginator = $query->paginate($perPage);
+
+        $transactions = $paginator->getCollection()->map(function (Order $order) {
+            $pr = $order->paymentRecord;
+            $itemsSummary = $order->orderItems
+                ->map(fn ($oi) => "{$oi->quantity}x {$oi->item_name}")
+                ->implode(', ');
+
+            return [
+                'order_id' => $order->id,
+                'order_uuid' => $order->uuid,
+                'queue_number' => $order->formatted_queue_number,
+                'order_date' => $order->order_date?->toDateString(),
+                'customer_name' => $order->customer_name,
+                'customer_type' => $order->user_id ? 'Registered' : 'Guest',
+                'status' => $order->status,
+                'cancellation_reason' => $order->cancellation_reason,
+                'total_amount' => (float) $order->total_amount,
+                'payment_method' => $pr?->method ?? 'counter_cash',
+                'payment_status' => $pr?->status ?? 'unverified',
+                'reference_number' => $pr?->reference_number,
+                'cash_received' => $pr?->cash_received !== null ? (float) $pr->cash_received : null,
+                'change_amount' => $pr?->change_amount !== null ? (float) $pr->change_amount : null,
+                'verified_by' => $pr?->verifiedBy?->name,
+                'verified_at' => $pr?->verified_at?->format('M d, Y • h:i A'),
+                'items_summary' => $itemsSummary,
+                'created_at' => $order->created_at?->format('M d, Y • h:i A') ?? '',
+            ];
+        })->values();
+
+        return ApiResponse::success([
+            'transactions' => $transactions,
+            'pagination' => [
+                'current_page' => $paginator->currentPage(),
+                'per_page' => $paginator->perPage(),
+                'total' => $paginator->total(),
+                'last_page' => $paginator->lastPage(),
+            ],
+        ], 'Transaction logs retrieved successfully');
+    }
+
+    /**
+     * Chronological audit log of operations and cancellations with optional search, action filter, and pagination.
      */
     public function auditLogs(Request $request): JsonResponse
     {
-        $logs = AuditLog::with('user:id,name,role')->latest()->take(100)->get()->map(function ($log) {
+        $perPage = min(100, max(1, $request->integer('per_page', 25)));
+        $search = trim((string) $request->query('search', ''));
+        $action = trim((string) $request->query('action', ''));
+        $role = trim((string) $request->query('role', ''));
+        $startDate = trim((string) $request->query('start_date', ''));
+        $endDate = trim((string) $request->query('end_date', ''));
+
+        $query = AuditLog::with('user:id,name,role')->latest('id');
+
+        if ($action !== '') {
+            $query->where('action', $action);
+        }
+
+        if ($role !== '') {
+            if ($role === 'system') {
+                $query->whereNull('user_id');
+            } else {
+                $query->whereHas('user', fn ($uq) => $uq->where('role', $role));
+            }
+        }
+
+        if ($startDate !== '') {
+            $query->whereDate('created_at', '>=', $startDate);
+        }
+
+        if ($endDate !== '') {
+            $query->whereDate('created_at', '<=', $endDate);
+        }
+
+        if ($search !== '') {
+            $needle = '%'.mb_strtolower($search).'%';
+            $query->where(function ($q) use ($needle) {
+                $q->whereRaw('LOWER(action) like ?', [$needle])
+                    ->orWhereRaw('LOWER(entity_type) like ?', [$needle])
+                    ->orWhereRaw("LOWER(COALESCE(CAST(entity_id AS TEXT), '')) like ?", [$needle])
+                    ->orWhereRaw("LOWER(COALESCE(CAST(details AS TEXT), '')) like ?", [$needle])
+                    ->orWhereHas('user', fn ($uq) => $uq->whereRaw('LOWER(name) like ?', [$needle]));
+            });
+        }
+
+        $paginator = $query->paginate($perPage);
+
+        $logs = $paginator->getCollection()->map(function ($log) {
             return [
                 'id' => $log->id,
                 'action' => $log->action,
@@ -138,10 +301,16 @@ class AdminReportController extends Controller
                 'ip_address' => $log->ip_address,
                 'created_at' => $log->created_at ? $log->created_at->format('M d, Y • h:i A') : '',
             ];
-        });
+        })->values();
 
         return ApiResponse::success([
             'logs' => $logs,
+            'pagination' => [
+                'current_page' => $paginator->currentPage(),
+                'per_page' => $paginator->perPage(),
+                'total' => $paginator->total(),
+                'last_page' => $paginator->lastPage(),
+            ],
         ], 'Audit logs retrieved successfully');
     }
 }

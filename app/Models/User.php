@@ -27,6 +27,9 @@ class User extends Authenticatable
         'password',
         'role',
         'is_active',
+        'notify_order_updates',
+        'notify_promotions',
+        'dark_mode',
     ];
 
     /**
@@ -49,6 +52,9 @@ class User extends Authenticatable
     {
         return [
             'is_active' => 'boolean',
+            'notify_order_updates' => 'boolean',
+            'notify_promotions' => 'boolean',
+            'dark_mode' => 'boolean',
             'password' => 'hashed',
         ];
     }

@@ -30,21 +30,59 @@ class ProfileController extends Controller
     }
 
     /**
-     * Update the authenticated user's display name.
+     * Update the authenticated user's display name and phone number.
      */
     public function update(Request $request): JsonResponse
     {
         $validated = $request->validate([
             'name' => 'required|string|max:255',
+            'phone_number' => 'nullable|string|max:30',
         ]);
 
         $user = $request->user();
         $user->name = trim($validated['name']);
+        if (array_key_exists('phone_number', $validated)) {
+            $phone = trim((string) ($validated['phone_number'] ?? ''));
+            $user->phone_number = $phone !== '' ? $phone : null;
+        }
         $user->save();
 
         return ApiResponse::success([
             'user' => $user->fresh(),
         ], 'Profile updated successfully');
+    }
+
+    /**
+     * Update notification and UI preferences for the authenticated user (all roles).
+     */
+    public function updatePreferences(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'notify_order_updates' => 'nullable|boolean',
+            'notify_promotions' => 'nullable|boolean',
+            'dark_mode' => 'nullable|boolean',
+        ]);
+
+        $user = $request->user();
+        if (array_key_exists('notify_order_updates', $validated)) {
+            $user->notify_order_updates = (bool) $validated['notify_order_updates'];
+        }
+        if (array_key_exists('notify_promotions', $validated)) {
+            $user->notify_promotions = (bool) $validated['notify_promotions'];
+        }
+        if (array_key_exists('dark_mode', $validated)) {
+            $user->dark_mode = (bool) $validated['dark_mode'];
+        }
+        $user->save();
+
+        return ApiResponse::success([
+            'user' => $user->fresh(),
+            'preferences' => [
+                'notify_order_updates' => (bool) $user->notify_order_updates,
+                'notify_promotions' => (bool) $user->notify_promotions,
+                'dark_mode' => (bool) $user->dark_mode,
+            ],
+        ], 'Preferences saved successfully');
     }
 
     /**
