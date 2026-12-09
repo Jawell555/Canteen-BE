@@ -405,6 +405,7 @@ class AdminMenuController extends Controller
     protected function menuImageValidationMessages(): array
     {
         return [
+            'image.uploaded' => 'Menu image failed to upload. Please ensure it is 5MB or smaller.',
             'image.image' => 'The selected file must be a valid image.',
             'image.mimetypes' => 'Menu image must be a JPG, JPEG, PNG, or WebP image.',
             'image.max' => 'Menu image must not exceed 5MB.',
