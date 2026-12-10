@@ -295,11 +295,16 @@ class AdminReportController extends Controller
                 'id' => $log->id,
                 'action' => $log->action,
                 'user_name' => $log->user ? $log->user->name.' ('.ucfirst($log->user->role).')' : 'System / Guest',
+                'actor_name' => $log->user?->name ?? 'System / Guest',
+                'actor_role' => $log->user?->role ?? 'system',
                 'entity_type' => $log->entity_type,
                 'entity_id' => $log->entity_id,
                 'details' => is_array($log->details) ? json_encode($log->details) : ($log->details ?: ''),
+                'details_data' => is_array($log->details) ? $log->details : null,
                 'ip_address' => $log->ip_address,
                 'created_at' => $log->created_at ? $log->created_at->format('M d, Y • h:i A') : '',
+                'created_date' => $log->created_at ? $log->created_at->format('M d, Y') : '',
+                'created_time' => $log->created_at ? $log->created_at->format('h:i A') : '',
             ];
         })->values();
 
